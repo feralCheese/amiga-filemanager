@@ -35,7 +35,11 @@ draws its own interface so that it looks and works the same on Kickstart
   You can extract from archives and create new ones ("Create ZIP...",
   "Create LHA...").
 - **Address toolbar:** Back, Forward, Up and Refresh, plus a location field
-  that takes typed paths, volume names, drive names and assigns.
+  that takes typed paths, volume names, drive names and assigns. On
+  Kickstart 2.0 and later, clicking into the field selects its text, so
+  typing replaces it.
+- **Options:** File > Options... sets whether the toolbar is shown and the
+  default view for drawers whose view has not been remembered.
 - **Follows the system:** shows disks as they are inserted or removed, and,
   on Kickstart 2.0 and later, refreshes a drawer when another program
   changes it. It never puts up an "insert volume" requester for a disk that

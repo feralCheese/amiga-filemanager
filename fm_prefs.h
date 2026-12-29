@@ -33,6 +33,14 @@ void fm_prefs_set_split(UWORD permille);
 int fm_prefs_toolbar(void);
 void fm_prefs_set_toolbar(int on);
 
+// The view for folders without one of their own (change options-card):
+// 0 icons / 1 list / 2 details / 3 large icons; 0 when none was saved.
+int fm_prefs_default_view(void);
+void fm_prefs_set_default_view(int view);
+
+// Save now if anything changed (the Options card's OK). 0 or FM_ERR_*.
+int fm_prefs_save_now(void);
+
 // Per-folder view: view 0 icons / 1 list / 2 details, sort 0 none / 1 name
 // / 2 size / 3 date / 4 type, rev and dirs 0/1. get returns 1 when the
 // folder has a saved view. set remembers it (most recent first); saved by

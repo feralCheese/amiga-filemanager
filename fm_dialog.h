@@ -16,6 +16,30 @@
 void fm_string_esc(struct Gadget *g, struct StringInfo *si,
 		   struct StringExtend *sx, struct Hook *hook, UBYTE *work);
 
+// The address field's selection on focus (change options-card), 2.0+:
+// while armed, the field is drawn selected (ActivePens sel) when it
+// becomes active; the first printable key replaces the text, Backspace or
+// Del clears it, a cursor key, Home, End or a second click drops the
+// selection and edits in place. On 1.3 (no edit hooks) nothing changes.
+// fm_string_arm arms it again after the field was left; call it when the
+// gadget is not active.
+struct fm_field_sel {
+	struct StringExtend *sx;
+	UBYTE pens[2], sel[2];
+	volatile UBYTE state; // 0 off, 1 selected (active), 2 armed
+};
+void fm_string_select(struct Gadget *g, struct StringInfo *si,
+		      struct StringExtend *sx, struct Hook *hook, UBYTE *work,
+		      struct fm_field_sel *fs, UBYTE sel_fg, UBYTE sel_bg);
+void fm_string_arm(struct fm_field_sel *fs);
+
+// The Options card (change options-card): Address toolbar ([x]; a click
+// or A) and Default view (a click or V steps through views[0..nviews-1]),
+// OK (Return) or Cancel (Esc). *toolbar and *view hold the starting
+// values and receive the result. Returns 1 for OK.
+int fm_ask_options(struct Window *parent, int *toolbar, int *view,
+		   const char *const views[], int nviews);
+
 // Ask for a name. buf holds the initial text and receives the result
 // (max bytes including the NUL). Return in the text field or OK accepts,
 // Cancel / Esc (outside the field) declines. Returns 1 on OK.

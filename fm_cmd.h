@@ -27,7 +27,7 @@ enum fm_cmd {
 	FM_CMD_FIND,
 	FM_CMD_CLI_HERE,  // open a CLI in a drawer
 	FM_CMD_PROPS,     // properties card of an item / the shown location
-	FM_CMD_OPTIONS,   // File > Options submenu (its items are FM_IS_SUB)
+	FM_CMD_OPTIONS,   // File > Options... (the Options card, change options-card)
 	FM_CMD_TOOLBAR,   // show/hide the address toolbar (change address-toolbar)
 	FM_CMD_QUIT,
 	// View

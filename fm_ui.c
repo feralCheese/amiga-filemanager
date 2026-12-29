@@ -94,9 +94,7 @@ static struct fm_cmd_def cmds[] = {
 	{ FM_CMD_ATTRS,        FM_MENU_FILE, 'I', FM_NEED_SEL, "Attributes..." },
 	{ FM_CMD_PROPS,        FM_MENU_FILE, 'S', 0,           "Properties..." },
 	SEP(FM_MENU_FILE),
-	{ FM_CMD_OPTIONS,      FM_MENU_FILE, 0,   0,           "Options" },
-	{ FM_CMD_TOOLBAR,      FM_MENU_FILE, 0,   FM_IS_TOGGLE | FM_IS_SUB,
-							"Address Toolbar" },
+	{ FM_CMD_OPTIONS,      FM_MENU_FILE, 0,   0,           "Options..." },
 	SEP(FM_MENU_FILE),
 	{ FM_CMD_QUIT,         FM_MENU_FILE, 'Q', 0,           "Quit" },
 	{ FM_CMD_CUT,          FM_MENU_EDIT, 'X', FM_NEED_SEL, "Cut" },
@@ -128,6 +126,8 @@ static struct fm_cmd_def cmds[] = {
 	{ FM_CMD_BACK,         FM_MENU_VIEW, 'B', 0,           "Back" },
 	{ FM_CMD_FORWARD,      FM_MENU_VIEW, 'W', 0,           "Forward" },
 	{ FM_CMD_UP,           FM_MENU_VIEW, 0,   FM_NEED_DIR, "Up a Level" },
+	SEP(FM_MENU_VIEW),
+	{ FM_CMD_TOOLBAR,      FM_MENU_VIEW, 0,   FM_IS_TOGGLE, "Address Toolbar" },
 	{ FM_CMD_KEYS,         FM_MENU_HELP, 'K', 0,           "Keys..." },
 	{ FM_CMD_ABOUT,        FM_MENU_HELP, 0,   0,           "About..." },
 };
@@ -149,8 +149,8 @@ static struct Image sep_image[NCMDS]; // separator lines (classic strip)
 #define SEP_H 5                       // separator item height in pixels
 static UBYTE item_menu_index[NCMDS]; // item number within its menu
 static UBYTE item_sub_index[NCMDS];  // subitem number, or NOSUB
-// The submenu marker after an item that has one (classic strip; one such
-// item in the strip: File > Options).
+// The submenu marker after an item that has one (classic strip; none at
+// present: File > Options... became the Options card).
 static struct IntuiText sub_arrow;
 static int toolbar_on; // the address toolbar is shown (change address-toolbar)
 
@@ -782,7 +782,8 @@ static void remember_view(void) {
 
 static void recall_view(void) {
 	UBYTE v = 0, so = 0, r = 0, d = 1;
-	fm_prefs_folder_get(cur_path, &v, &so, &r, &d);
+	if (!fm_prefs_folder_get(cur_path, &v, &so, &r, &d))
+		v = (UBYTE)fm_prefs_default_view(); // Options: Default view
 	if (v > 3 || (v == 3 && !fm_sys_info()->enhanced))
 		v = 0; // Large Icons only where offered: Icons elsewhere
 	if (so > 4)
@@ -1792,7 +1793,9 @@ static void cmd_paste(void) {
 // (drawn here, clicks handled from MOUSEBUTTONS like the tree and pane),
 // then a string gadget with the location shown. Return in it goes to the
 // typed location; Esc (2.0+ hook, or typed on 1.3) puts the shown one
-// back. File > Options > Address Toolbar shows or hides the row.
+// back. View > Address Toolbar (and the Options card) shows or hides the
+// row. On 2.0+ the field starts with its text selected (change
+// options-card): typing replaces it, a cursor key edits it in place.
 
 #define TB_BUTTONS 4
 static const UBYTE tb_cmd[TB_BUTTONS] = {
@@ -1807,6 +1810,7 @@ static struct StringInfo tb_si;
 static UBYTE tb_buf[FM_MAX_PATH], tb_work[FM_MAX_PATH];
 static struct StringExtend tb_sx;
 static struct Hook tb_hook;
+static struct fm_field_sel tb_sel;    // its select-on-focus state (2.0+)
 static int tb_added;                  // tb_g is in the window's list
 static int tb_field_active;           // the user is typing in it
 #define TB_GADGET_ID 0x7B01
@@ -1821,7 +1825,13 @@ static void tb_setup(void) {
 	tb_g.GadgetType = GTYP_STRGADGET;
 	tb_g.SpecialInfo = (APTR)&tb_si;
 	tb_g.GadgetID = TB_GADGET_ID;
-	fm_string_esc(&tb_g, &tb_si, &tb_sx, &tb_hook, tb_work);
+	{ // selected: white on blue where there are 4 colours, else inverse
+		int deep = win && win->RPort->BitMap
+			   && win->RPort->BitMap->Depth >= 2;
+		fm_string_select(&tb_g, &tb_si, &tb_sx, &tb_hook, tb_work,
+				 &tb_sel, (UBYTE)(deep ? 2 : 0),
+				 (UBYTE)(deep ? 3 : 1));
+	}
 }
 
 // The row's geometry; the tree and pane start below it (*in_y).
@@ -1960,6 +1970,20 @@ static void draw_toolbar(void) {
 		tb_set_field();
 }
 
+// The field was left without Return (a click elsewhere). On 1.3 Esc
+// cannot end typing: it is typed in, so the click finishes it, and the
+// field shows the location again instead of the text with a box in it.
+static void tb_leave(void) {
+	int k;
+	tb_field_active = 0;
+	fm_string_arm(&tb_sel); // selected next time
+	for (k = 0; tb_buf[k]; k++)
+		if (tb_buf[k] == FM_ESC_CODE) {
+			tb_set_field();
+			break;
+		}
+}
+
 // After a navigation or a change of state: buttons whose state changed,
 // and the field.
 static void tb_update(void) {
@@ -2032,6 +2056,20 @@ static void go_history(int dir) {
 	draw_status();
 }
 
+// Merge the DOS list's drives and volumes into the tree (what changed, as
+// fm_tree_refresh_volumes says), keeping the menus and the pane's disk
+// state in step. When the selection moved (2) the caller navigates.
+static int merge_volumes(char *added, char *removed) {
+	int r = fm_tree_refresh_volumes(added, removed);
+	if (r && !(r & 2)) {
+		if (cur_disk) // "No disk" -> "Not a DOS disk"
+			cur_disk = fm_tree_selected_disk();
+		update_floppy(); // a drive may have come or gone
+		sync_menus();
+	}
+	return r;
+}
+
 // A location typed into the field: its volume path in the tree and pane;
 // a file shows its drawer with the file selected.
 static void go_typed(const char *text) {
@@ -2039,7 +2077,7 @@ static void go_typed(const char *text) {
 	const struct fm_provider_ops *p;
 	struct fm_entry e;
 	const char *t = text;
-	int ok = 0, l, cut;
+	int ok = 0, l, cut = 0, r = 0;
 	APTR old;
 
 	while (*t == ' ')
@@ -2054,9 +2092,13 @@ static void go_typed(const char *text) {
 	busy(1);
 	if (fm_provider_canonical(t, full) == 0) {
 		old = fm_sys_quiet();
-		if (fm_tree_reveal(full)) {
-			ok = 1;
-		} else { // perhaps a file: its drawer
+		ok = fm_tree_reveal(full);
+		// The Lock that found it may have started a handler that was
+		// not running (RAM: on 2.0+ until first used): a volume the
+		// tree has not seen yet.
+		if (!ok && (r = merge_volumes(0, 0)) != 0)
+			ok = fm_tree_reveal(full);
+		if (!ok) { // perhaps a file: its drawer
 			l = (int)strlen(full);
 			for (cut = l - 1; cut > 0 && full[cut] != '/' && full[cut] != ':';
 			     cut--)
@@ -2074,8 +2116,12 @@ static void go_typed(const char *text) {
 	}
 	if (!ok) {
 		busy(0);
+		if (r & 2)
+			navigate(); // the selection moved to a new volume
 		(fm_bat(op_msg, sizeof(op_msg)), fm_bs("Not found: "), fm_bs(t));
 		draw_status();
+		if (r)
+			fm_tree_draw();
 		return; // the field keeps what was typed
 	}
 	fm_tree_draw();
@@ -2174,15 +2220,9 @@ static void volume_check(void) {
 		return;
 	}
 	vol_pending = 0;
-	r = fm_tree_refresh_volumes(added, removed);
+	r = merge_volumes(added, removed);
 	if (!r)
 		return;
-	if (cur_disk && !(r & 2)) // "No disk" -> "Not a DOS disk"
-		cur_disk = fm_tree_selected_disk();
-	if (!(r & 2)) { // a drive may have come or gone
-		update_floppy();
-		sync_menus();
-	}
 	if (keep_op_msg)
 		; // Disk Copy's result stays
 	else if (removed[0])
@@ -3971,6 +4011,51 @@ static int dispatch(int cmd) {
 	return r;
 }
 
+// Show or hide the address toolbar (View > Address Toolbar, the Options
+// card); the tree and pane take its room. Saved at exit, or by the card.
+static void set_toolbar(int on) {
+	if (!on == !toolbar_on)
+		return;
+	toolbar_on = on;
+	fm_prefs_set_toolbar(toolbar_on);
+	tb_field_active = 0;
+	clear_interior();
+	layout();
+	draw_all();
+}
+
+// File > Options... (change options-card): the Address toolbar and the
+// Default view, applied at once and saved.
+static void cmd_options(void) {
+	static const char *const views[4] = { "Icons", "List", "Details",
+					       "Large Icons" };
+	int n = fm_sys_info()->enhanced ? 4 : 3; // Large Icons where offered
+	int tb = toolbar_on, v = fm_prefs_default_view(), old_v, err;
+	UBYTE a, b, c, d;
+
+	if (v >= n)
+		v = 0;
+	old_v = v;
+	if (!fm_ask_options(win, &tb, &v, views, n))
+		return;
+	set_toolbar(tb);
+	fm_prefs_set_default_view(v);
+	err = fm_prefs_save_now();
+	if (err)
+		(fm_bat(op_msg, sizeof(op_msg)), fm_bs("Options not saved: "),
+		 fm_bs(fm_err_text(err)));
+	else
+		(fm_bat(op_msg, sizeof(op_msg)), fm_bs("Options saved"));
+	// The shown folder follows a new default if it has no view of its own.
+	if (v != old_v && !fm_pane_in_results()
+	    && !fm_prefs_folder_get(cur_path, &a, &b, &c, &d)) {
+		recall_view();
+		after_op();
+		return;
+	}
+	draw_status();
+}
+
 static int dispatch_cmd(int cmd) {
 	// (A tree-menu command acts on its node, not on the pane selection
 	// the enabled state is about.)
@@ -4098,15 +4183,11 @@ static int dispatch_cmd(int cmd) {
 			navigate();
 		}
 		break;
-	case FM_CMD_TOOLBAR: // File > Options > Address Toolbar
-		toolbar_on = !toolbar_on;
-		fm_prefs_set_toolbar(toolbar_on);
-		tb_field_active = 0;
-		clear_interior();
-		layout();
-		draw_all();
+	case FM_CMD_TOOLBAR: // View > Address Toolbar
+		set_toolbar(!toolbar_on);
 		break;
-	case FM_CMD_OPTIONS: // only opens its submenu
+	case FM_CMD_OPTIONS: // File > Options...
+		cmd_options();
 		break;
 	default:
 		// Other commands are wired up by tasks 5.x.
@@ -4409,8 +4490,8 @@ int fm_ui_run(void) {
 					split_end();
 					break;
 				}
-				if (code == SELECTDOWN)
-					tb_field_active = 0; // a click ends typing
+				if (code == SELECTDOWN && tb_field_active)
+					tb_leave(); // a click ends typing
 				if (tb_pressed >= 0 && code == SELECTUP) {
 					int k = tb_pressed;
 					tb_pressed = -1;
@@ -4555,6 +4636,7 @@ int fm_ui_run(void) {
 				if (addr == (APTR)&tb_g && cls == IDCMP_GADGETUP) {
 					int esc = code == FM_ESC_CODE, k;
 					tb_field_active = 0;
+					fm_string_arm(&tb_sel); // selected next time
 					for (k = 0; tb_buf[k]; k++)
 						if (tb_buf[k] == FM_ESC_CODE)
 							esc = 1; // 1.3: Esc typed in

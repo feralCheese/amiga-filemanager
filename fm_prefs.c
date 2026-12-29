@@ -18,10 +18,12 @@ extern struct DosLibrary *DOSBase;
 #define KEY_COMPUTER "COMPUTER="
 #define KEY_SPLIT "SPLIT="
 #define KEY_TOOLBAR "TOOLBAR="
+#define KEY_VIEW "VIEW="
 #define KEY_FOLDER "FOLDER="
 static char computer[FM_MAX_NAME] = "Amiga";
 static UWORD split_pm; // tree share of the width in 1/1000, 0 = default
 static UBYTE toolbar_off; // the address toolbar was switched off
+static UBYTE default_view; // 0-3: the view of folders with none of their own
 static int dirty;      // folder views / split changed since the last save
 
 // Folder views, most recently changed first.
@@ -87,7 +89,12 @@ static int num(const char **p) { // decimal at *p, then past one ','
 static void parse_line(const char *l, int len) {
 	int kc = (int)sizeof(KEY_COMPUTER) - 1, ks = (int)sizeof(KEY_SPLIT) - 1;
 	int kf = (int)sizeof(KEY_FOLDER) - 1, kt = (int)sizeof(KEY_TOOLBAR) - 1;
-	if (len >= kt && !strncmp(l, KEY_TOOLBAR, kt)) {
+	int kv = (int)sizeof(KEY_VIEW) - 1;
+	if (len >= kv && !strncmp(l, KEY_VIEW, kv)) {
+		const char *p = l + kv;
+		int v = num(&p);
+		default_view = (UBYTE)(v >= 0 && v <= 3 ? v : 0);
+	} else if (len >= kt && !strncmp(l, KEY_TOOLBAR, kt)) {
 		const char *p = l + kt;
 		toolbar_off = (UBYTE)(num(&p) == 0);
 	} else if (len >= kc && !strncmp(l, KEY_COMPUTER, kc)) {
@@ -184,6 +191,8 @@ static int write_file(const char *name) {
 		ok = put_str(fh, KEY_SPLIT) && put_num(fh, split_pm, '\n');
 	if (ok && toolbar_off) // absent means shown
 		ok = put_str(fh, KEY_TOOLBAR) && put_num(fh, 0, '\n');
+	if (ok && default_view) // absent means Icons
+		ok = put_str(fh, KEY_VIEW) && put_num(fh, default_view, '\n');
 	for (i = 0; ok && i < nfolders; i++) {
 		const struct fview *f = &folders[i];
 		ok = put_str(fh, KEY_FOLDER) && put_num(fh, f->view, ',')
@@ -229,6 +238,21 @@ void fm_prefs_set_toolbar(int on) {
 		toolbar_off = (UBYTE)!on;
 		dirty = 1;
 	}
+}
+
+int fm_prefs_default_view(void) {
+	return default_view;
+}
+
+void fm_prefs_set_default_view(int view) {
+	if (view >= 0 && view <= 3 && (UBYTE)view != default_view) {
+		default_view = (UBYTE)view;
+		dirty = 1;
+	}
+}
+
+int fm_prefs_save_now(void) {
+	return dirty ? save() : 0;
 }
 
 void fm_prefs_set_split(UWORD pm) {

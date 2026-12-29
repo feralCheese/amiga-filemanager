@@ -123,14 +123,57 @@ static void make_button(struct button *bt, WORD x, WORD y, WORD w, WORD h,
 // it on every INTUITICKS (~10/s while the dialog is active) and at the end.
 // Intuition calls hooks with a0 = hook, a2 = SGWork, a1 = message; the
 // stub below passes them to C on the stack.
+// With h_Data set (fm_string_select, the address field), the field also
+// starts with its text selected: see there.
+static void unselect(struct fm_field_sel *fs, struct SGWork *sgw) {
+	fs->state = 0;
+	fs->sx->ActivePens[0] = fs->pens[0];
+	fs->sx->ActivePens[1] = fs->pens[1];
+	sgw->Actions |= SGA_REDISPLAY;
+}
+
 __attribute__((used)) ULONG fm_esc_hook_c(struct Hook *h, struct SGWork *sgw,
 					  ULONG *msg) {
-	(void)h;
+	struct fm_field_sel *fs = (struct fm_field_sel *)h->h_Data;
+	if (*msg == SGH_CLICK) {
+		// The click that activates the field keeps the selection; a
+		// later click places the cursor.
+		if (fs && fs->state == 2)
+			fs->state = 1;
+		else if (fs && fs->state)
+			unselect(fs, sgw);
+		return 1;
+	}
 	if (*msg != SGH_KEY)
 		return 0;
 	if (sgw->IEvent->ie_Code == RAW_ESC) { // key down only
 		sgw->Actions = (sgw->Actions & ~(SGA_USE | SGA_BEEP)) | SGA_END;
 		sgw->Code = ESC_CODE;
+		return 1;
+	}
+	if (fs && fs->state) {
+		switch (sgw->EditOp) {
+		case EO_INSERTCHAR: // a typed character replaces the text
+		case EO_REPLACECHAR:
+			sgw->WorkBuffer[0] = (UBYTE)sgw->Code;
+			sgw->WorkBuffer[1] = 0;
+			sgw->NumChars = 1;
+			sgw->BufferPos = 1;
+			unselect(fs, sgw);
+			break;
+		case EO_DELBACKWARD: // Backspace or Del clears it
+		case EO_DELFORWARD:
+			sgw->WorkBuffer[0] = 0;
+			sgw->NumChars = 0;
+			sgw->BufferPos = 0;
+			unselect(fs, sgw);
+			break;
+		case EO_NOOP:
+			break; // a key that did nothing (Shift alone)
+		default: // cursor keys, Home, End, Return: edit in place
+			unselect(fs, sgw);
+			break;
+		}
 	}
 	return 1;
 }
@@ -1202,6 +1245,137 @@ void fm_string_esc(struct Gadget *g, struct StringInfo *si,
 	sx->WorkBuffer = work;
 	si->Extension = sx;
 	g->Flags |= GFLG_STRINGEXTEND;
+}
+
+void fm_string_select(struct Gadget *g, struct StringInfo *si,
+		      struct StringExtend *sx, struct Hook *hook, UBYTE *work,
+		      struct fm_field_sel *fs, UBYTE sel_fg, UBYTE sel_bg) {
+	fm_string_esc(g, si, sx, hook, work);
+	if (!(g->Flags & GFLG_STRINGEXTEND))
+		return; // 1.3: no hooks, the field works as before
+	memset(fs, 0, sizeof(*fs));
+	fs->sx = sx;
+	fs->pens[0] = sx->ActivePens[0];
+	fs->pens[1] = sx->ActivePens[1];
+	fs->sel[0] = sel_fg;
+	fs->sel[1] = sel_bg;
+	hook->h_Data = fs;
+	fm_string_arm(fs);
+}
+
+void fm_string_arm(struct fm_field_sel *fs) {
+	if (!fs->sx)
+		return;
+	fs->sx->ActivePens[0] = fs->sel[0]; // drawn selected when it activates
+	fs->sx->ActivePens[1] = fs->sel[1];
+	fs->state = 2;
+}
+
+// ---- Options card (change options-card) -----------------------------------------
+
+#define ID_OPT_TB 30
+#define ID_OPT_VIEW 31
+#define RAW_A 0x20
+
+int fm_ask_options(struct Window *parent, int *toolbar, int *view,
+		   const char *const views[], int nviews) {
+	static struct button bview, ok, cancel;
+	static struct Gadget gtb;
+	struct NewWindow nw;
+	struct Window *w;
+	WORD x0 = 14, y1, y2, xv, bw, bh;
+	int tb = *toolbar, v = *view, result = -1;
+
+	if (nviews <= 0)
+		return 0;
+	if (v < 0 || v >= nviews)
+		v = 0;
+	font_metrics();
+	bh = (WORD)(rh + 4);
+	bw = (WORD)(10 * fw);
+	y1 = (WORD)(14 + 4);
+	y2 = (WORD)(y1 + rh + 10);
+	xv = (WORD)(x0 + 14 * fw);
+	memset(&nw, 0, sizeof(nw));
+	nw.Width = (WORD)(xv + 14 * fw + x0);
+	nw.Height = (WORD)(y2 + bh + 12 + bh + 8);
+	memset(&gtb, 0, sizeof(gtb));
+	gtb.LeftEdge = x0;
+	gtb.TopEdge = y1;
+	gtb.Width = (WORD)(24 * fw);
+	gtb.Height = rh;
+	gtb.Flags = GFLG_GADGHNONE;
+	gtb.Activation = GACT_RELVERIFY;
+	gtb.GadgetType = GTYP_BOOLGADGET;
+	gtb.GadgetID = ID_OPT_TB;
+	make_button(&bview, xv, y2, (WORD)(14 * fw), bh, "", ID_OPT_VIEW);
+	make_button(&ok, x0, (WORD)(nw.Height - bh - 6), bw, bh, "OK", ID_OK);
+	make_button(&cancel, (WORD)(nw.Width - bw - x0),
+		    (WORD)(nw.Height - bh - 6), bw, bh, "Cancel", ID_CANCEL);
+	gtb.NextGadget = &bview.g;
+	bview.g.NextGadget = &ok.g;
+	ok.g.NextGadget = &cancel.g;
+	centre_on_screen(&nw);
+	nw.DetailPen = (UBYTE)-1;
+	nw.BlockPen = (UBYTE)-1;
+	nw.IDCMPFlags = IDCMP_GADGETUP | IDCMP_RAWKEY;
+	nw.Flags = WFLG_DRAGBAR | WFLG_DEPTHGADGET | WFLG_ACTIVATE
+		   | WFLG_SMART_REFRESH | WFLG_NOCAREREFRESH | WFLG_RMBTRAP;
+	nw.FirstGadget = &gtb;
+	nw.Title = (UBYTE *)"Options";
+	nw.Type = WBENCHSCREEN;
+	w = OpenWindow(&nw);
+	if (!w)
+		return 0;
+	text_at(w->RPort, x0, (WORD)(y2 + 2), "Default view:", 13, PEN_TEXT,
+		PEN_BG);
+
+#define OPT_DRAW()                                                           \
+	do {                                                                 \
+		text_at(w->RPort, x0, y1, tb ? "[x] Address toolbar"        \
+					     : "[ ] Address toolbar",        \
+			22, PEN_TEXT, PEN_BG);                               \
+		text_at(w->RPort, (WORD)(xv + fw), (WORD)(y2 + 2), views[v],  \
+			12, PEN_TEXT, PEN_BG);                               \
+	} while (0)
+
+	OPT_DRAW();
+	while (result < 0) {
+		struct IntuiMessage *m;
+		WaitPort(w->UserPort);
+		while ((m = (struct IntuiMessage *)GetMsg(w->UserPort))) {
+			ULONG cls = m->Class;
+			UWORD code = m->Code;
+			struct Gadget *g = (struct Gadget *)m->IAddress;
+			int id = -1;
+			ReplyMsg((struct Message *)m);
+			if (cls == IDCMP_GADGETUP)
+				id = g->GadgetID;
+			else if (cls == IDCMP_RAWKEY)
+				id = code == RAW_RETURN ? ID_OK
+				     : code == RAW_ESC ? ID_CANCEL
+				     : code == RAW_A   ? ID_OPT_TB
+				     : code == RAW_V   ? ID_OPT_VIEW : -1;
+			if (id == ID_OK)
+				result = 1;
+			else if (id == ID_CANCEL)
+				result = 0;
+			else if (id == ID_OPT_TB)
+				tb = !tb;
+			else if (id == ID_OPT_VIEW)
+				v = v + 1 < nviews ? v + 1 : 0;
+			if ((id == ID_OPT_TB || id == ID_OPT_VIEW) && result < 0)
+				OPT_DRAW();
+		}
+	}
+#undef OPT_DRAW
+	drain(w);
+	close_dialog(w, parent);
+	if (result) {
+		*toolbar = tb;
+		*view = v;
+	}
+	return result;
 }
 
 int fm_pick_drawer(struct Window *parent, const char *title, const char *what,
