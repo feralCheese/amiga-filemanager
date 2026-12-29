@@ -1,4 +1,9 @@
 # File Manager for the Amiga
+Don't shoot me down before I explain :) 
+
+I'm not a hardened Amiga user; I went from shared owning both a Vic-20 and C64 with my brothers, to buying my own Commodore Plus/4, Disk drive, and printer (with the funds from my first Job in '85), to jumping straight into PC's. All I've known since is DOS, then Windows and all its variants since. So - I'm used to being able to explore the drives in a visual form - generally with a Tree view style control depicting drives and folders, with a pane showing contents. Recently, i've been expanding my retro computer collection, and am now the owner of a selection of Amigas - which I wished I had the money and time to spend when they were current machines..
+
+I know what you're thinking; "What about Dopus?" :) Yes - its feature rich and almost certainly does more than this program....... but I cant get on with the UI! To me it seems a little all over the place with its selection of buttons for functions. This is entirely my opinionated bias coming from a sheltered PC background! this program is my take on how I want to traverse the amiga file systems...
 
 An Explorer-style file manager for AmigaOS. A tree of drives and drawers is
 on the left, and the contents of the chosen drawer are on the right. It runs
