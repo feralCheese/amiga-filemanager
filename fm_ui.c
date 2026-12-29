@@ -819,11 +819,6 @@ static void busy(int on) {
 
 // The tree selection is the current directory (spec: selecting a tree node
 // navigates the pane).
-#ifdef FM_REPORT // test builds: steps on the CLI (Disk Copy's way back)
-#define UI_TRACE(s) fm_sys_say("ui: " s "\n")
-#else
-#define UI_TRACE(s) ((void)0)
-#endif
 static int nav_from_hist; // navigate() for Back/Forward: no new entry
 static void tb_update(void);
 
@@ -905,10 +900,8 @@ static void drain_main_input(void) {
 // is SMART_REFRESH, so what a dialog covered comes back by itself, and an
 // extra repaint made the pane flash once more.)
 static void after_op(void) {
-	UI_TRACE("after_op: tree");
 	if (fm_tree_refresh()) // current directory vanished: tree moved up
 		fm_tree_selected_path(cur_path);
-	UI_TRACE("after_op: tree done");
 	cur_disk = fm_tree_selected_disk();
 	update_floppy();
 	fm_tree_draw();
@@ -927,9 +920,7 @@ static void after_op(void) {
 		fm_pane_open_empty(cur_path);
 		fm_notify_watch("");
 	} else {
-		UI_TRACE("after_op: pane");
 		fm_pane_open(cur_path); // selection is gone with the old listing
-		UI_TRACE("after_op: pane done");
 		fm_notify_watch(cur_path); // the drawer may have moved up
 	}
 	fm_notify_drop(); // our own changes: just re-listed
@@ -1110,36 +1101,64 @@ static void src_dir(char *out) {
 		memcpy(out, cur_path, FM_MAX_PATH);
 }
 
-// Drops from/to Workbench: icons go along with their objects
-// (with_icons), and Workbench hears about the change (notify_wb: 1 = the
+// Drops to Workbench: Workbench hears about the change (notify_wb: 1 = the
 // copies/moved items were added at the destination, 2 = the sources were
 // removed - a move out of a Workbench drawer).
-static int with_icons, notify_wb;
+static int notify_wb;
 static int ends_with_ci(const char *s, const char *tail);
 
-static void icon_along(int move, const char *src, const char *dst,
-		       struct fm_progress *pr) {
+// ---- objects and their icons (change icon-pairs) ------------------------------
+// In every view an object X takes its icon X.info along: Copy, Move,
+// Delete and Rename (and Paste, drops, extracting from and packing into
+// archives, which go through the same code). Acting on X.info alone acts
+// on the icon alone. A selected X.info whose object is selected too is
+// handled once, with the object.
+
+// Copy or move src's icon beside dst. 0, or FM_ERR_* (FM_ERR_EXISTS: an
+// icon of that name is already at the destination and is kept).
+static int icon_along(int move, const char *src, const char *dst,
+		      struct fm_progress *pr) {
 	static char si[FM_MAX_PATH + 6], di[FM_MAX_PATH + 6];
 	const struct fm_provider_ops *p;
 	struct fm_entry e;
 	int ls = (int)strlen(src), ld = (int)strlen(dst);
-	if (ls + 6 > FM_MAX_PATH || ld + 6 > FM_MAX_PATH)
-		return;
+	if (ends_with_ci(src, ".info") || ls + 6 > FM_MAX_PATH
+	    || ld + 6 > FM_MAX_PATH)
+		return 0; // an icon has no icon
 	memcpy(si, src, (unsigned long)ls);
 	memcpy(si + ls, ".info", 6);
 	memcpy(di, dst, (unsigned long)ld);
 	memcpy(di + ld, ".info", 6);
 	p = fm_provider_for_path(si);
 	if (!p || p->stat(si, &e))
-		return; // no icon
-	if (move)
-		fm_op_move(si, di, pr);
-	else
-		fm_op_copy(si, di, pr);
+		return 0; // no icon
+	return move ? fm_op_move(si, di, pr) : fm_op_copy(si, di, pr);
 }
 
-// Large Icons (change large-icons-view): the view hides "<name>.info", so
-// Delete and Rename take an object's icon along. A missing icon is fine.
+// "X.info" whose object X is among the sources of this command: it goes
+// with X, not on its own.
+static int icon_of_source(const char *path) {
+	static char obj[FM_MAX_PATH], p[FM_MAX_PATH];
+	struct fm_entry e;
+	ULONG it = 0;
+	int l = (int)strlen(path), k, r;
+
+	if (l <= 5 || !ends_with_ci(path, ".info"))
+		return 0;
+	memcpy(obj, path, (unsigned long)(l - 5));
+	obj[l - 5] = 0;
+	if (!slist && !tsrc[0] && !fm_pane_in_results()) { // the pane's drawer
+		for (k = l - 5; k > 0 && obj[k - 1] != '/' && obj[k - 1] != ':'; k--)
+			;
+		return obj[k] && fm_pane_selected_named(obj + k);
+	}
+	while ((r = src_next(&it, &e, p, 0)) != 0)
+		if (r > 0 && fm_path_same(p, obj))
+			return 1;
+	return 0;
+}
+
+// The icon path of p ("p.info"); 0 if it does not fit.
 static int icon_path(const char *p, char *out) {
 	int l = (int)strlen(p);
 	if (l + 6 > FM_MAX_PATH)
@@ -1149,22 +1168,25 @@ static int icon_path(const char *p, char *out) {
 	return 1;
 }
 
-static void icon_delete(const char *path, struct fm_progress *pr) {
+// 1 if path has an icon beside it (path.info).
+static int has_icon(const char *path) {
 	static char ip[FM_MAX_PATH + 6];
 	const struct fm_provider_ops *p;
 	struct fm_entry e;
-	if (!icon_path(path, ip) || !(p = fm_provider_for_path(ip))
-	    || p->stat(ip, &e))
-		return;
-	fm_op_delete(ip, 0, pr);
+	return !ends_with_ci(path, ".info") && icon_path(path, ip)
+	       && (p = fm_provider_for_path(ip)) != 0 && !p->stat(ip, &e);
+}
+
+static int icon_delete(const char *path, struct fm_progress *pr) {
+	static char ip[FM_MAX_PATH + 6];
+	if (!has_icon(path) || !icon_path(path, ip))
+		return 0;
+	return fm_op_delete(ip, 0, pr);
 }
 
 static int icon_rename(const char *from, const char *to) {
 	static char fi[FM_MAX_PATH + 6], ti[FM_MAX_PATH + 6];
-	const struct fm_provider_ops *p;
-	struct fm_entry e;
-	if (!icon_path(from, fi) || !icon_path(to, ti)
-	    || !(p = fm_provider_for_path(fi)) || p->stat(fi, &e))
+	if (!has_icon(from) || !icon_path(from, fi) || !icon_path(to, ti))
 		return 0; // no icon: nothing to do
 	return fm_op_rename(fi, ti);
 }
@@ -1231,6 +1253,15 @@ static int count_entry(struct fm_progress *pr, const char *path,
 		n += t.files + t.dirs;
 		b = t.bytes;
 	}
+	{ // its icon travels along: its bytes count too (icon-pairs)
+		static char ip[FM_MAX_PATH + 6];
+		const struct fm_provider_ops *ip_p;
+		struct fm_entry ie;
+		if (!ends_with_ci(path, ".info") && icon_path(path, ip)
+		    && (ip_p = fm_provider_for_path(ip)) != 0
+		    && !ip_p->stat(ip, &ie) && !ie.is_dir)
+			b += ie.size;
+	}
 	if (bcnt_n < bcnt_cap) {
 		bcnt[2 * bcnt_n] = n;
 		bcnt[2 * bcnt_n + 1] = b;
@@ -1281,9 +1312,8 @@ static void run_batch(int move, const char *dest_dir, const char *title,
 	int backward = move && !tsrc[0] && !slist;
 	ULONG idx = backward ? fm_pane_count() : 0, done = 0, k = 0;
 	ULONG total = src_count(), items, bytes;
-	int err = 0, ferr, r;
-	// Icons go along for Workbench drops, and when Large Icons hides them
-	int icons = with_icons || state.view == FM_CMD_VIEW_LARGE;
+	ULONG skipped = 0, paired = 0;
+	int err = 0, ferr, r, skip_err = 0;
 
 	busy(1);
 	fm_progress_begin(&pr, win, title, 0, 0);
@@ -1300,21 +1330,25 @@ static void run_batch(int move, const char *dest_dir, const char *title,
 			err = FM_ERR_NOMEM;
 			break;
 		}
-		if (icons && ends_with_ci(src, ".info")) {
-			// the icon may have travelled already with its object
-			const struct fm_provider_ops *dp = fm_provider_for_path(dst);
-			struct fm_entry de;
-			if (dp && !dp->stat(dst, &de)) {
-				done++;
-				snap(&pr, fk);
-				continue;
-			}
+		if (icon_of_source(src)) { // it goes (or went) with its object:
+			paired++;          // one item with it, not one of its own
+			snap(&pr, fk);
+			continue;
 		}
 		err = move ? fm_op_move(src, dst, &pr) : fm_op_copy(src, dst, &pr);
 		if (err)
 			break;
-		if (icons) // Workbench icons travel with their objects
-			icon_along(move, src, dst, &pr);
+		{ // the object's icon goes along
+			int ie = icon_along(move, src, dst, &pr);
+			if (ie == FM_ERR_CANCEL) {
+				err = ie;
+				break;
+			}
+			if (ie) { // e.g. an icon of that name is already there
+				skipped++;
+				skip_err = ie;
+			}
+		}
 		if (notify_wb & 1)
 			fm_wb_notify(dst, 1);
 		if (notify_wb & 2)
@@ -1331,7 +1365,10 @@ static void run_batch(int move, const char *dest_dir, const char *title,
 	fm_progress_end(&pr);
 	busy(0);
 	drain_main_input();
-	report(verb, done, total, err, 0);
+	if (skipped) // the objects went; some icons stayed where they were
+		report2(verb, done, total - paired, err, skipped, skip_err);
+	else
+		report(verb, done, total - paired, err, 0);
 	after_op();
 }
 
@@ -1347,14 +1384,17 @@ static void run_delete(void) {
 	struct fm_progress pr;
 	struct fm_entry e;
 	ULONG idx = tsrc[0] ? 0 : fm_pane_count(), done = 0, skipped = 0, k = 0;
-	ULONG total = src_count();
+	ULONG total = src_count(), paired = 0;
 	int err = 0, n, r;
 
 	n = (fm_bat(line, sizeof(line)), fm_bs("Delete "));
 	if (total == 1 && src_single(&e)) {
+		ULONG it = 0;
 		n = fm_bs("'");
 		n = fm_bs((const char *)e.name);
-		n = fm_bs("'?");
+		// "Delete 'Foo' and its icon?" (icon-pairs)
+		n = fm_bs(src_next(&it, &e, path, 0) == 1 && has_icon(path)
+				  ? "' and its icon?" : "'?");
 	} else {
 		n = fm_bn((LONG)total);
 		n = fm_bs(" items?");
@@ -1378,6 +1418,14 @@ static void run_delete(void) {
 			err = FM_ERR_NOMEM;
 			break;
 		}
+		if (icon_of_source(path)) { // one item with its object:
+			paired++;            // deleted here if still there, not counted
+			if (entry_of(path, &e)
+			    && (err = fm_op_delete(path, 1, &pr)) != 0)
+				break;
+			snap(&pr, fk);
+			continue;
+		}
 		err = fm_op_delete(path, 0, &pr);
 		if (err == FM_ERR_PROT) {
 			n = (fm_bat(line, sizeof(line)), fm_bs("'"));
@@ -1395,8 +1443,14 @@ static void run_delete(void) {
 		}
 		if (err)
 			break;
-		if (state.view == FM_CMD_VIEW_LARGE) // its hidden icon goes too
-			icon_delete(path, &pr);
+		// Its icon goes too (icon-pairs), even if its d bit is clear:
+		// the object was deleted, an icon on its own would be left over.
+		if ((err = icon_delete(path, &pr)) == FM_ERR_PROT) {
+			static char ip[FM_MAX_PATH + 6];
+			err = icon_path(path, ip) ? fm_op_delete(ip, 1, &pr) : 0;
+		}
+		if (err)
+			break;
 		done++;
 		snap(&pr, fk);
 	}
@@ -1404,7 +1458,7 @@ static void run_delete(void) {
 	fm_progress_end(&pr);
 	busy(0);
 	drain_main_input();
-	report("Deleted", done, total, err, skipped);
+	report("Deleted", done, total - paired, err, skipped);
 	after_op();
 }
 
@@ -1459,8 +1513,10 @@ static void cmd_rename(void) {
 	if (fm_path_join(to, to, name))
 		return;
 	err = fm_op_rename(from, to);
-	if (!err && state.view == FM_CMD_VIEW_LARGE) // and its hidden icon
-		err = icon_rename(from, to);
+	if (!err && (err = icon_rename(from, to)) != 0)
+		// the icon could not follow (e.g. one of the new name is there):
+		// the object goes back, so the pair stays together (icon-pairs)
+		fm_op_rename(to, from);
 	report("Renamed", err ? 0 : 1, 1, err, 0);
 	after_op();
 }
@@ -1588,6 +1644,30 @@ static void cmd_clip_put(int op) {
 		fm_bs(" (internal)");
 }
 
+// The clip's entry names (NUL-separated), gathered while counting, so an
+// X.info whose object X is on the clip too goes with X (icon-pairs).
+static char *clip_names;
+static ULONG clip_names_len, clip_names_cap;
+
+static int clip_has(const char *name, int len) {
+	ULONG o = 0;
+	while (o < clip_names_len) {
+		const char *q = clip_names + o;
+		int l = (int)strlen(q);
+		if (l == len && strncmp(q, name, (unsigned long)len) == 0)
+			return 1;
+		o += (ULONG)l + 1;
+	}
+	return 0;
+}
+
+// name is "X.info" and X is on the clip.
+static int clip_icon_of_entry(const char *name) {
+	int l = (int)strlen(name);
+	return clip_names && l > 5 && ends_with_ci(name, ".info")
+	       && clip_has(name, l - 5);
+}
+
 static void cmd_paste(void) {
 	static char src[FM_MAX_PATH], dst[FM_MAX_PATH];
 	const char *to = dest_dir();
@@ -1595,7 +1675,7 @@ static void cmd_paste(void) {
 	struct fm_clip_head h;
 	struct fm_clip_entry ce;
 	struct fm_progress pr;
-	ULONG i, done = 0, skipped = 0;
+	ULONG i, done = 0, skipped = 0, paired = 0;
 	int err = fm_clip_read_begin(&h), skip_err = 0;
 
 	if (err) {
@@ -1615,11 +1695,21 @@ static void cmd_paste(void) {
 	{ // counting pass over the clip's entries, then read them again
 		ULONG items = 0, bytes = 0;
 		bcnt_start(h.count);
+		clip_names_cap = h.count * FM_MAX_NAME;
+		clip_names = clip_names_cap ? fm_mem_alloc(clip_names_cap) : 0;
+		clip_names_len = 0;
 		for (i = 0; i < h.count && !err; i++) {
 			struct fm_entry e;
 			if (fm_clip_read_entry(&ce)) {
 				err = FM_ERR_IO;
 				break;
+			}
+			if (clip_names) {
+				ULONG l = (ULONG)strlen(ce.name) + 1;
+				if (clip_names_len + l <= clip_names_cap) {
+					memcpy(clip_names + clip_names_len, ce.name, l);
+					clip_names_len += l;
+				}
 			}
 			if (fm_path_join(src, h.dir, ce.name) || !entry_of(src, &e)) {
 				memset(&e, 0, sizeof(e)); // gone: skipped later
@@ -1644,8 +1734,22 @@ static void cmd_paste(void) {
 			err = FM_ERR_NOMEM;
 			break;
 		}
+		if (clip_icon_of_entry(ce.name)) { // goes with its object:
+			paired++;                  // one item with it
+			snap(&pr, i);
+			continue;
+		}
 		r = h.op == FM_CLIP_CUT ? fm_op_move(src, dst, &pr)
 					: fm_op_copy(src, dst, &pr);
+		if (!r) { // the object's icon goes along (icon-pairs)
+			int ie = icon_along(h.op == FM_CLIP_CUT, src, dst, &pr);
+			if (ie == FM_ERR_CANCEL)
+				r = ie;
+			else if (ie) {
+				skipped++;
+				skip_err = ie;
+			}
+		}
 		if (r == FM_ERR_EXISTS || r == FM_ERR_NOTFOUND) {
 			skipped++; // already there / source gone: skip, go on
 			skip_err = r;
@@ -1664,6 +1768,9 @@ static void cmd_paste(void) {
 		snap(&pr, i);
 	}
 	bcnt_free();
+	if (clip_names)
+		fm_mem_free(clip_names, clip_names_cap);
+	clip_names = 0;
 	fm_clip_read_end();
 	{
 		int ferr = fm_op_flush(to); // archives: write the index
@@ -1675,8 +1782,8 @@ static void cmd_paste(void) {
 	drain_main_input();
 	if (h.op == FM_CLIP_CUT && !err && !skipped)
 		fm_clip_clear(); // the entries have moved: the clip is spent
-	report2(h.op == FM_CLIP_CUT ? "Moved" : "Pasted", done, h.count, err,
-		skipped, skip_err);
+	report2(h.op == FM_CLIP_CUT ? "Moved" : "Pasted", done, h.count - paired,
+		err, skipped, skip_err);
 	after_op();
 }
 
@@ -2067,9 +2174,7 @@ static void volume_check(void) {
 		return;
 	}
 	vol_pending = 0;
-	UI_TRACE("volume_check");
 	r = fm_tree_refresh_volumes(added, removed);
-	UI_TRACE("volume_check done");
 	if (!r)
 		return;
 	if (cur_disk && !(r & 2)) // "No disk" -> "Not a DOS disk"
@@ -2433,12 +2538,11 @@ static void receive_drop(WORD x, WORD y, UWORD count, const char *paths,
 	fm_find_stop();
 	slist = paths;
 	slist_n = count;
-	with_icons = wb;
 	notify_wb = wb && move ? 2 : 0;
 	modal(1);
 	run_transfer(move, dest);
 	modal(0);
-	with_icons = notify_wb = 0;
+	notify_wb = 0;
 	slist = 0;
 	slist_n = 0;
 	if (move && from)
@@ -2482,9 +2586,8 @@ static void drag_drop(WORD mx, WORD my, UWORD qual) {
 		// Workbench shows what arrived (and, after a move, what left a
 		// drawer it may have open too)
 		notify_wb = move ? 3 : 1;
-		with_icons = 1; // Workbench shows objects by their icons
 		run_transfer(move, dest);
-		notify_wb = with_icons = 0;
+		notify_wb = 0;
 	} else
 		run_transfer(move, dest);
 }
@@ -3561,7 +3664,6 @@ static void cmd_diskcopy(UWORD node) {
 	u.step = dc_step;
 	u.user = 0;
 	err = fm_diskcopy(&s, from == to ? &s : &d, verify, &u, &written);
-	UI_TRACE("diskcopy returned");
 	fm_progress_end(&dc_pr);
 	busy(0);
 	drain_main_input();
@@ -3595,11 +3697,9 @@ static void cmd_diskcopy(UWORD node) {
 		fm_bs("Disk Copy: ");
 		fm_bs(err == FM_ERR_NOTSUP ? "the drives differ" : fm_err_text(err));
 	}
-	UI_TRACE("diskcopy: message");
 	fm_volwatch_event(); // both drives are back with DOS: follow them
 	keep_op_msg = 1;
 	after_op();
-	UI_TRACE("diskcopy: done");
 }
 
 // Right button over the tree: Rename (the computer root only) and Properties

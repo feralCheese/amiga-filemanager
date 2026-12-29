@@ -1579,6 +1579,16 @@ int fm_pane_is_selected(ULONG index) {
 	return is_sel(index);
 }
 
+int fm_pane_selected_named(const char *name) {
+	const struct pentry *e;
+	ULONG i;
+	for (i = 0; i < count; i++)
+		if (is_sel(i) && (e = entry_at(i)) != 0
+		    && fm_name_cmp(e->name, name) == 0)
+			return 1;
+	return 0;
+}
+
 int fm_pane_in_area(WORD x, WORD y) {
 	return x >= px && x < px + area_w() && y >= py && y < py + ph;
 }

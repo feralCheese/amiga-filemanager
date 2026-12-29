@@ -99,6 +99,9 @@ LONG fm_pane_item_at(WORD x, WORD y);
 // -1 not in the cached part of the listing.
 int fm_pane_item_kind(ULONG index);
 int fm_pane_is_selected(ULONG index);
+// 1 if a selected entry is called name (case ignored), among the entries
+// the listing holds (change icon-pairs: is Foo selected beside Foo.info?).
+int fm_pane_selected_named(const char *name);
 int fm_pane_in_area(WORD x, WORD y);
 // Scroller events (GADGETDOWN/GADGETUP/MOUSEMOVE). Returns 1 if handled.
 int fm_pane_gadget(ULONG idcmp_class, APTR address);
