@@ -70,6 +70,16 @@ int fm_ask_replace(struct Window *parent, const char *dst,
 		   const struct fm_entry *src, const struct fm_entry *old,
 		   int *all);
 
+// The Format card (change format-disk): the drive, the new volume's Name
+// (a field, typed into straight away; Return there is Format), File
+// system (a click or F steps through types[0..ntypes-1]), and, when
+// full_ok, Quick format (Q) and Verify (V); Make bootable (B) when
+// boot_ok. Format or Cancel (Esc). name (max bytes) holds the default and
+// receives the name. Returns 1 for Format, with the choices set.
+int fm_ask_format(struct Window *parent, const char *drive, char *name,
+		  int max, const char *const types[], int ntypes, int *type,
+		  int *quick, int *verify, int *boot, int full_ok, int boot_ok);
+
 // A tooltip (change ui-polish): text in a small framed box centred on
 // screen x, with its top at screen y, kept on the screen. It never takes
 // the focus and has no input. fm_tip_close(NULL) does nothing.

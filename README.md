@@ -42,6 +42,9 @@ draws its own interface so that it looks and works the same on Kickstart
   default view for drawers whose view has not been remembered.
 - **Keyboard:** F10 opens the menus and Shift+F10 the context menu, so every
   command works without the mouse. Help > Keys lists the keys.
+- **Format:** floppies (full or quick, verify, bootable) and other drives
+  after typing the volume's name. The disk the system booted from is
+  refused.
 - **Icons:** programs get their own icon. A name cut short in the pane shows
   in full when the pointer rests on it.
 - **Follows the system:** shows disks as they are inserted or removed, and,

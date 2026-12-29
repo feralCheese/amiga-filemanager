@@ -391,6 +391,11 @@ static int is_disk_drive(struct DosList *d) {
 // process's own port.
 LONG fm_doslist_packet(struct MsgPort *port, LONG type, LONG arg1,
 		       LONG *res2) {
+	return fm_doslist_packet2(port, type, arg1, 0, res2);
+}
+
+LONG fm_doslist_packet2(struct MsgPort *port, LONG type, LONG arg1,
+			LONG arg2, LONG *res2) {
 	static struct StandardPacket sp __attribute__((aligned(4)));
 	struct Process *me = (struct Process *)FindTask(0);
 	struct MsgPort *reply = &me->pr_MsgPort;
@@ -409,6 +414,7 @@ LONG fm_doslist_packet(struct MsgPort *port, LONG type, LONG arg1,
 	sp.sp_Pkt.dp_Port = reply;
 	sp.sp_Pkt.dp_Type = type;
 	sp.sp_Pkt.dp_Arg1 = arg1;
+	sp.sp_Pkt.dp_Arg2 = arg2;
 	PutMsg(port, &sp.sp_Msg);
 	WaitPort(reply);
 	GetMsg(reply);
@@ -461,7 +467,109 @@ static int floppy_of(struct DosList *d, struct fm_drive_dev *out) {
 	out->secs = env[DE_BLKSPERTRACK];
 	out->block = env[DE_SIZEBLOCK] * 4;
 	out->handler = d->dol_Task;
+	out->dostype = env[DE_TABLESIZE] >= DE_DOSTYPE ? env[DE_DOSTYPE]
+						       : 0x444F5300UL;
+	out->floppy = 1;
 	return 1;
+}
+
+// Format (change format-disk): a floppy, or a disk drive Format() or
+// ACTION_FORMAT can prepare - a partition, RAD: (ramdrive.device; the
+// RAM: handler itself has no device).
+static int format_of(struct DosList *d, struct fm_drive_dev *out) {
+	struct DeviceNode *dn = (struct DeviceNode *)d;
+	struct FileSysStartupMsg *fs;
+	struct drive_info di;
+	ULONG *env;
+	int kind;
+
+	if (floppy_of(d, out))
+		return 1;
+	if (d->dol_Type != FM_DOSL_DEVICE || !is_disk_drive(d))
+		return 0;
+	drive_info_of(d, &di);
+	kind = classify(&di);
+	if (kind == FM_DRIVE_RAM ? !same_ci(di.dev, "ramdrive.device")
+				 : kind != FM_DRIVE_HD)
+		return 0;
+	fs = (struct FileSysStartupMsg *)addr_of(dn->dn_Startup);
+	env = (ULONG *)addr_of(fs->fssm_Environ);
+	if (env[DE_TABLESIZE] < DE_UPPERCYL || env[DE_TABLESIZE] >= 64
+	    || env[DE_UPPERCYL] < env[DE_LOWCYL] || !env[DE_NUMHEADS]
+	    || !env[DE_BLKSPERTRACK] || !env[DE_SIZEBLOCK])
+		return 0;
+	copy_bstr(d->dol_Name, out->name, FM_DEV_NAME);
+	bstr_ok(fs->fssm_Device, out->device, (int)sizeof(out->device));
+	out->unit = fs->fssm_Unit;
+	out->flags = fs->fssm_Flags;
+	out->low_cyl = env[DE_LOWCYL];
+	out->cyls = env[DE_UPPERCYL] - env[DE_LOWCYL] + 1;
+	out->heads = env[DE_NUMHEADS];
+	out->secs = env[DE_BLKSPERTRACK];
+	out->block = env[DE_SIZEBLOCK] * 4;
+	out->handler = d->dol_Task;
+	out->dostype = di.dostype ? di.dostype : 0x444F5300UL;
+	out->floppy = 0;
+	return 1;
+}
+
+int fm_doslist_format_dev(const char *dev, struct fm_drive_dev *out) {
+	BPTR p;
+	int guard = 0, found = 0;
+	char nm[FM_DEV_NAME];
+
+	if (!DOSBase || !dev || !dev[0])
+		return 0;
+	Forbid();
+	if (fm_doslist_find()) {
+		p = (BPTR)(head_addr >> 2);
+		while (p && guard++ < DOSLIST_MAX_NODES && !found) {
+			struct DosList *d = (struct DosList *)addr_of(p);
+			if (d->dol_Type == FM_DOSL_DEVICE
+			    && copy_bstr(d->dol_Name, nm, FM_DEV_NAME) > 0
+			    && same_ci(nm, dev))
+				found = format_of(d, out);
+			p = d->dol_Next;
+		}
+	}
+	Permit();
+	return found;
+}
+
+// The SYS: assign's own lock names its volume (fl_Volume): no new Lock, so
+// no "insert volume" requester when that disk is out.
+int fm_doslist_boot_disk(struct MsgPort *handler, char *name) {
+	BPTR p;
+	int guard = 0, boot = 0, seen = 0;
+	char nm[FM_DEV_NAME];
+
+	if (!DOSBase || !handler)
+		return 0;
+	Forbid();
+	if (fm_doslist_find()) {
+		p = (BPTR)(head_addr >> 2);
+		while (p && guard++ < DOSLIST_MAX_NODES && !seen) {
+			struct DosList *d = (struct DosList *)addr_of(p);
+			if (d->dol_Type == FM_DOSL_ASSIGN && d->dol_Lock
+			    && copy_bstr(d->dol_Name, nm, FM_DEV_NAME) > 0
+			    && same_ci(nm, "SYS")) {
+				struct FileLock *fl =
+					(struct FileLock *)addr_of(d->dol_Lock);
+				struct DosList *v = 0;
+				seen = 1;
+				if (readable((ULONG)fl) && fl->fl_Volume)
+					v = (struct DosList *)addr_of(fl->fl_Volume);
+				if (v && readable((ULONG)v) && v->dol_Task == handler) {
+					boot = 1;
+					if (name)
+						copy_bstr(v->dol_Name, name, FM_MAX_NAME);
+				}
+			}
+			p = d->dol_Next;
+		}
+	}
+	Permit();
+	return boot;
 }
 
 int fm_doslist_drive_dev(const char *dev, struct fm_drive_dev *out) {

@@ -18,9 +18,12 @@
 #include <devices/trackdisk.h>
 #include <dos/dos.h>
 #include <dos/dosextens.h>
+#include <dos/dostags.h>
 #include <inline/exec.h>
+#include <proto/dos.h>
 
 extern struct ExecBase *SysBase;
+extern struct DosLibrary *DOSBase;
 
 // Test builds (-Report): each step on the CLI, to see where a drive stops
 // answering. Normal builds stay silent.
@@ -470,4 +473,234 @@ int fm_diskcopy(const struct fm_drive_dev *s, const struct fm_drive_dev *d,
 
 int fm_diskcopy_left_alone(void) {
 	return left_alone;
+}
+
+// ---- Format (change format-disk) ----------------------------------------------
+
+static ULONG bad_track;
+
+ULONG fm_format_bad_track(void) {
+	return bad_track;
+}
+
+// The boot code (our own, the usual sequence): find dos.library's
+// resident and return its init routine in a0 with d0 = 0, which strap
+// then starts; d0 = -1 if there is none.
+static const UBYTE boot_code[38] = {
+	0x43, 0xfa, 0x00, 0x18,       // lea dosname(pc),a1
+	0x4e, 0xae, 0xff, 0xa0,       // jsr FindResident(a6)
+	0x4a, 0x80, 0x67, 0x0a,       // tst.l d0 / beq.s fail
+	0x20, 0x40,                   // move.l d0,a0
+	0x20, 0x68, 0x00, 0x16,       // move.l rt_Init(a0),a0
+	0x70, 0x00, 0x4e, 0x75,       // moveq #0,d0 / rts
+	0x70, 0xff, 0x4e, 0x75,       // fail: moveq #-1,d0 / rts
+	'd', 'o', 's', '.', 'l', 'i', 'b', 'r', 'a', 'r', 'y', 0
+};
+
+// Byte offset of block blk of the drive's partition.
+static ULONG blk_off(const struct fm_drive_dev *d, ULONG blk) {
+	return (d->low_cyl * d->heads * d->secs + blk) * d->block;
+}
+
+static ULONG sum_neg(const ULONG *b, int n, int skip) {
+	ULONG s = 0;
+	int i;
+	for (i = 0; i < n; i++)
+		if (i != skip)
+			s += b[i];
+	return (ULONG)-(LONG)s;
+}
+
+static void bcpl_name(UBYTE *at, const char *name) {
+	int n = (int)strlen(name);
+	if (n > 30)
+		n = 30;
+	at[0] = (UBYTE)n;
+	memcpy(at + 1, name, (unsigned long)n);
+}
+
+// An OFS volume written block by block (1.3's ROM file system has no
+// ACTION_FORMAT): boot block "DOS\0", the root block in the middle of
+// the disk and its bitmap after it, every other block free.
+static int write_ofs(struct drv *v, const struct fm_drive_dev *d,
+		     const char *name) {
+	ULONG *b = (ULONG *)vbuf, *m = b + 128;
+	ULONG blocks = d->cyls * d->heads * d->secs, root = blocks / 2, n;
+	struct DateStamp ds;
+
+	if (d->block != 512 || tsize < 1024 || blocks - 2 > 127 * 32)
+		return FM_ERR_NOTSUP;
+	DateStamp(&ds);
+	memset(b, 0, 1024);
+	b[0] = 0x444F5300UL; // "DOS\0", not bootable
+	b[2] = root;
+	if (cmd(v, CMD_WRITE, b, 1024, blk_off(d, 0)))
+		return FM_ERR_IO;
+	memset(b, 0, 1024);
+	b[0] = 2;                     // T_HEADER
+	b[3] = 72;                    // hash table size
+	b[78] = 0xFFFFFFFFUL;         // bitmap valid
+	b[79] = root + 1;             // the bitmap block
+	b[105] = (ULONG)ds.ds_Days;   // root changed
+	b[106] = (ULONG)ds.ds_Minute;
+	b[107] = (ULONG)ds.ds_Tick;
+	bcpl_name((UBYTE *)b + 432, name);
+	b[118] = (ULONG)ds.ds_Days;   // volume changed
+	b[119] = (ULONG)ds.ds_Minute;
+	b[120] = (ULONG)ds.ds_Tick;
+	b[121] = (ULONG)ds.ds_Days;   // created
+	b[122] = (ULONG)ds.ds_Minute;
+	b[123] = (ULONG)ds.ds_Tick;
+	b[127] = 1;                   // ST_ROOT
+	b[5] = sum_neg(b, 128, 5);
+	for (n = 2; n < blocks; n++) // bit set = free, block 2 is bit 0
+		if (n != root && n != root + 1)
+			m[1 + (n - 2) / 32] |= 1UL << ((n - 2) & 31);
+	m[0] = sum_neg(m, 128, 0);
+	if (cmd(v, CMD_WRITE, b, 1024, blk_off(d, root)))
+		return FM_ERR_IO;
+	cmd(v, CMD_UPDATE, 0, 0, 0);
+	return 0;
+}
+
+// The file system writes its new, empty volume (the drive is inhibited).
+static int init_fs(struct drv *v, const struct fm_drive_dev *d,
+		   const char *name, ULONG dostype) {
+	if (DOSBase->dl_lib.lib_Version >= 36) {
+		static char dn[FM_DEV_NAME + 2];
+		APTR old;
+		BOOL ok;
+		LONG e;
+		int l = (int)strlen(d->name);
+		memcpy(dn, d->name, (unsigned long)l);
+		dn[l] = ':';
+		dn[l + 1] = 0;
+		old = fm_sys_quiet();
+		ok = Format((CONST_STRPTR)dn, (CONST_STRPTR)name, dostype);
+		e = ok ? 0 : IoErr();
+		fm_sys_loud(old);
+		if (ok)
+			return 0;
+		bad_track = (ULONG)-1;
+		return e == ERROR_DISK_WRITE_PROTECTED ? FM_ERR_PROT : FM_ERR_IO;
+	}
+	{
+		static UBYTE bn[32] __attribute__((aligned(4)));
+		LONG r2 = 0;
+		bcpl_name(bn, name);
+		if (fm_doslist_packet2(d->handler, ACTION_FORMAT,
+				       (LONG)((ULONG)bn >> 2), (LONG)dostype, &r2))
+			return 0;
+		if (d->floppy && v->open && dostype == 0x444F5300UL)
+			return write_ofs(v, d, name);
+		bad_track = (ULONG)-1;
+		return r2 == ERROR_DISK_WRITE_PROTECTED ? FM_ERR_PROT : FM_ERR_IO;
+	}
+}
+
+// Make the floppy start the Amiga: our boot code in its first two blocks.
+static int write_boot(struct drv *v, const struct fm_drive_dev *d,
+		      ULONG dostype) {
+	ULONG *b = (ULONG *)vbuf, s = 0, i;
+	memset(b, 0, 1024);
+	b[0] = dostype;
+	b[2] = d->cyls * d->heads * d->secs / 2; // the root block
+	memcpy((UBYTE *)b + 12, boot_code, sizeof(boot_code));
+	for (i = 0; i < 256; i++) { // the boot block sum, carries wrapped
+		ULONG x = s + b[i];
+		s = x < s ? x + 1 : x;
+	}
+	b[1] = ~s;
+	if (cmd(v, CMD_WRITE, b, 1024, blk_off(d, 0)))
+		return FM_ERR_IO;
+	cmd(v, CMD_UPDATE, 0, 0, 0);
+	return 0;
+}
+
+static int all_zero(const ULONG *b, ULONG n) {
+	for (n /= 4; n; n--)
+		if (*b++)
+			return 0;
+	return 1;
+}
+
+int fm_format(const struct fm_drive_dev *d, const char *name, ULONG dostype,
+	      int flags, const struct fm_fmt_ui *u) {
+	int v36 = SysBase->LibNode.lib_Version >= 36, err = 0;
+	ULONG mem = (v36 ? MEMF_PUBLIC : MEMF_CHIP) | MEMF_CLEAR, t, mark;
+	struct drv *v = &sd;
+
+	bad_track = 0;
+	left_alone = 0;
+	memset(&sd, 0, sizeof(sd));
+	sd.sig = -1;
+	sd.d = d;
+	tsize = d->secs * d->block;
+	tracks = d->cyls * d->heads;
+	vbuf = cbuf = 0;
+	nbuf = nlent = 0;
+	if (d->floppy) {
+		if (tracks > MAX_TRACKS)
+			return FM_ERR_NOTSUP;
+		vbuf = AllocMem(tsize, mem); // the empty track, block scratch
+		if (vbuf && (flags & FM_FMT_VERIFY))
+			cbuf = AllocMem(tsize, mem); // the read-back
+		if (!vbuf || ((flags & FM_FMT_VERIFY) && !cbuf)) {
+			free_bufs();
+			return FM_ERR_NOMEM;
+		}
+		if (!drv_open(v, d))
+			err = FM_ERR_IO;
+		else if (!has_disk(v))
+			err = FM_ERR_NOTFOUND;
+		else if (write_protected(v))
+			err = FM_ERR_PROT;
+	} else if (!(flags & FM_FMT_QUICK))
+		err = FM_ERR_NOTSUP;
+	if (!err) {
+		inhibit(v, 1); // DOS lets go of the drive
+		if (left_alone)
+			err = FM_ERR_INUSE; // (1.3 twin: it would not answer)
+	}
+	if (!err && d->floppy && !(flags & FM_FMT_QUICK)) {
+		mark = changes(v);
+		for (t = 0; t < tracks && !err; t++) {
+			LONG e;
+			if (u->step(u->user, t, tracks, 0)) {
+				err = FM_ERR_CANCEL;
+				break;
+			}
+			if (changes(v) != mark) {
+				err = FM_ERR_NOTFOUND; // the disk was changed
+				break;
+			}
+			memset(vbuf, 0, tsize);
+			e = cmd(v, TD_FORMAT, vbuf, tsize, offset(v, t));
+			if (e == TDERR_WriteProt)
+				err = FM_ERR_PROT;
+			else if (e) {
+				err = FM_ERR_IO;
+				bad_track = t;
+			} else if (flags & FM_FMT_VERIFY) {
+				if (u->step(u->user, t, tracks, 1)) {
+					err = FM_ERR_CANCEL;
+					break;
+				}
+				cmd(v, CMD_UPDATE, 0, 0, 0);
+				cmd(v, CMD_CLEAR, 0, 0, 0); // the disk, not the cache
+				if (rd(v, t, cbuf) || !all_zero((const ULONG *)cbuf, tsize)) {
+					err = FM_ERR_IO;
+					bad_track = t;
+				}
+			}
+		}
+		cmd(v, CMD_UPDATE, 0, 0, 0);
+	}
+	if (!err)
+		err = init_fs(v, d, name, dostype);
+	if (!err && (flags & FM_FMT_BOOT) && d->floppy && v->open)
+		err = write_boot(v, d, dostype);
+	drv_close(v); // motor off, the drive back to DOS: it reads the disk
+	free_bufs();
+	return err;
 }

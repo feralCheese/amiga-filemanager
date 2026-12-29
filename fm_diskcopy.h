@@ -48,6 +48,32 @@ struct fm_dc_ui {
 int fm_diskcopy(const struct fm_drive_dev *src, const struct fm_drive_dev *dst,
 		int verify, const struct fm_dc_ui *ui, ULONG *written);
 
+// ---- Format (change format-disk) ----------------------------------------------
+// Sharing Disk Copy's drive plumbing (exec device, inhibit rules).
+
+struct fm_fmt_ui {
+	// Before each track of a full format, and before reading it back
+	// (verifying = 1): done of total tracks. Nonzero cancels.
+	int (*step)(void *user, ULONG done, ULONG total, int verifying);
+	void *user;
+};
+#define FM_FMT_QUICK  1 // no track pass: the file system writes anew
+#define FM_FMT_VERIFY 2 // read every formatted track back
+#define FM_FMT_BOOT   4 // write a boot block (floppies)
+
+// Format the disk in d as volume name with dostype ("DOS\0" etc.).
+// Floppies: a full format writes every track (TD_FORMAT), then the file
+// system is set up - Format() on 2.0+, ACTION_FORMAT on 1.3, or on a 1.3
+// floppy whose file system lacks it, the OFS root and bitmap written
+// here. Other drives: quick only. Returns 0, FM_ERR_PROT (write-
+// protected), FM_ERR_NOTFOUND (no disk, or it was changed), FM_ERR_INUSE
+// (1.3: the file system would not let go of the drive), FM_ERR_CANCEL,
+// FM_ERR_NOMEM, FM_ERR_NOTSUP, or FM_ERR_IO (fm_format_bad_track() says
+// which track, or (ULONG)-1 when the file system could not be set up).
+int fm_format(const struct fm_drive_dev *d, const char *name, ULONG dostype,
+	      int flags, const struct fm_fmt_ui *ui);
+ULONG fm_format_bad_track(void);
+
 // After fm_diskcopy: 1 if a drive was not taken from AmigaDOS because its
 // file system had not mounted the disk in it (Kickstart 1.3 does not
 // answer ACTION_INHIBIT then). Its new contents show once the disk is

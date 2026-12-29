@@ -1360,6 +1360,220 @@ void fm_string_arm(struct fm_field_sel *fs) {
 	fs->state = 2;
 }
 
+// ---- Format (change format-disk) -------------------------------------------------
+
+#define ID_FMT_TYPE 40
+#define ID_FMT_QUICK 41
+#define ID_FMT_VERIFY 42
+#define ID_FMT_BOOT 43
+#define ID_FMT_GO 44
+#define RAW_F 0x23
+#define RAW_Q 0x10
+#define RAW_V2 0x34
+#define RAW_B 0x35
+#define FMT_COLS 44
+
+static void fmt_hit(struct Gadget *g, WORD x, WORD y, WORD w, WORD h, UWORD id) {
+	memset(g, 0, sizeof(*g));
+	g->LeftEdge = x;
+	g->TopEdge = y;
+	g->Width = w;
+	g->Height = h;
+	g->Flags = GFLG_GADGHNONE;
+	g->Activation = GACT_RELVERIFY;
+	g->GadgetType = GTYP_BOOLGADGET;
+	g->GadgetID = id;
+}
+
+int fm_ask_format(struct Window *parent, const char *drive, char *name,
+		  int max, const char *const types[], int ntypes, int *type,
+		  int *quick, int *verify, int *boot, int full_ok, int boot_ok) {
+	static UBYTE sbuf[32], undo[32], work[32];
+	static struct StringInfo si;
+	static struct StringExtend sx_ext;
+	static struct Hook esc_hook;
+	static struct Gadget sg, gq, gv, gb;
+	static struct Border sborder;
+	static WORD sxy[10];
+	static struct button btype, go, cancel;
+	struct NewWindow nw;
+	struct Window *w;
+	WORD x0 = 14, xv, y[6], bw, bh, sw;
+	int result = -1, i, t = *type, q = *quick, v = *verify, b = *boot;
+
+	font_metrics();
+	if (ntypes <= 0)
+		return 0;
+	if (t < 0 || t >= ntypes)
+		t = 0;
+	if (max > (int)sizeof(sbuf))
+		max = sizeof(sbuf);
+	for (i = 0; i < max - 1 && name[i]; i++)
+		sbuf[i] = (UBYTE)name[i];
+	sbuf[i] = 0;
+	bh = (WORD)(rh + 4);
+	bw = (WORD)(10 * fw);
+	xv = (WORD)(x0 + 13 * fw);
+	sw = (WORD)(30 * fw);
+	for (y[0] = 14 + 4, i = 1; i < 6; i++) // the rows
+		y[i] = (WORD)(y[i - 1] + rh + (i <= 2 ? 6 : 2));
+	memset(&si, 0, sizeof(si));
+	si.Buffer = sbuf;
+	si.UndoBuffer = undo;
+	si.MaxChars = (WORD)max;
+	si.BufferPos = (WORD)strlen((const char *)sbuf);
+	sxy[0] = -3;             sxy[1] = -2;
+	sxy[2] = (WORD)(sw + 2); sxy[3] = -2;
+	sxy[4] = (WORD)(sw + 2); sxy[5] = (WORD)(rh);
+	sxy[6] = -3;             sxy[7] = (WORD)(rh);
+	sxy[8] = -3;             sxy[9] = -2;
+	memset(&sborder, 0, sizeof(sborder));
+	sborder.FrontPen = PEN_TEXT;
+	sborder.DrawMode = JAM1;
+	sborder.Count = 5;
+	sborder.XY = sxy;
+	memset(&sg, 0, sizeof(sg));
+	sg.LeftEdge = xv;
+	sg.TopEdge = y[1];
+	sg.Width = sw;
+	sg.Height = (WORD)(rh - 1);
+	sg.Flags = GFLG_GADGHCOMP;
+	sg.Activation = GACT_RELVERIFY;
+	sg.GadgetType = GTYP_STRGADGET;
+	sg.GadgetRender = (APTR)&sborder;
+	sg.SpecialInfo = (APTR)&si;
+	sg.GadgetID = ID_STR;
+	if (IntuitionBase->LibNode.lib_Version >= 37 && GfxBase
+	    && GfxBase->DefaultFont) { // Esc in the field cancels (2.0+)
+		memset(&sx_ext, 0, sizeof(sx_ext));
+		memset(&esc_hook, 0, sizeof(esc_hook));
+		esc_hook.h_Entry = (HOOKFUNC)fm_esc_hook_entry;
+		sx_ext.Font = GfxBase->DefaultFont;
+		sx_ext.Pens[0] = sx_ext.ActivePens[0] = PEN_TEXT;
+		sx_ext.Pens[1] = sx_ext.ActivePens[1] = PEN_BG;
+		sx_ext.EditHook = &esc_hook;
+		sx_ext.WorkBuffer = work;
+		si.Extension = &sx_ext;
+		sg.Flags |= GFLG_STRINGEXTEND;
+	}
+	memset(&nw, 0, sizeof(nw));
+	nw.Width = (WORD)(FMT_COLS * fw + 2 * x0);
+	nw.Height = (WORD)(y[5] + rh + 10 + bh + 8);
+	make_button(&btype, xv, (WORD)(y[2] - 2), (WORD)(20 * fw), bh, "",
+		    ID_FMT_TYPE);
+	fmt_hit(&gq, x0, y[3], (WORD)(24 * fw), rh, ID_FMT_QUICK);
+	fmt_hit(&gv, x0, y[4], (WORD)(24 * fw), rh, ID_FMT_VERIFY);
+	fmt_hit(&gb, x0, y[5], (WORD)(24 * fw), rh, ID_FMT_BOOT);
+	make_button(&go, x0, (WORD)(nw.Height - bh - 6), bw, bh, "Format",
+		    ID_FMT_GO);
+	make_button(&cancel, (WORD)(nw.Width - bw - x0),
+		    (WORD)(nw.Height - bh - 6), bw, bh, "Cancel", ID_CANCEL);
+	sg.NextGadget = &btype.g;
+	btype.g.NextGadget = full_ok ? &gq : (boot_ok ? &gb : &go.g);
+	gq.NextGadget = &gv;
+	gv.NextGadget = boot_ok ? &gb : &go.g;
+	gb.NextGadget = &go.g;
+	go.g.NextGadget = &cancel.g;
+	centre_on_screen(&nw);
+	nw.DetailPen = (UBYTE)-1;
+	nw.BlockPen = (UBYTE)-1;
+	nw.IDCMPFlags = IDCMP_GADGETUP | IDCMP_RAWKEY;
+	nw.Flags = WFLG_DRAGBAR | WFLG_DEPTHGADGET | WFLG_ACTIVATE
+		   | WFLG_SMART_REFRESH | WFLG_NOCAREREFRESH | WFLG_RMBTRAP;
+	nw.FirstGadget = &sg;
+	nw.Title = (UBYTE *)"Format";
+	nw.Type = WBENCHSCREEN;
+	w = OpenWindow(&nw);
+	fm_sys_sample(); // task 7.3: chip with the dialog open
+	if (!w)
+		return 0;
+	text_at(w->RPort, x0, y[0], "Drive:", 13, PEN_TEXT, PEN_BG);
+	text_at(w->RPort, xv, y[0], drive, 30, PEN_TEXT, PEN_BG);
+	text_at(w->RPort, x0, y[1], "Name:", 13, PEN_TEXT, PEN_BG);
+	text_at(w->RPort, x0, y[2], "File system:", 13, PEN_TEXT, PEN_BG);
+	if (!full_ok)
+		text_at(w->RPort, x0, y[3], "Quick format (this drive)", 26,
+			PEN_TEXT, PEN_BG);
+#define FMT_DRAW()                                                           \
+	do {                                                                 \
+		text_at(w->RPort, (WORD)(xv + fw), y[2], types[t], 18,       \
+			PEN_TEXT, PEN_BG);                                   \
+		if (full_ok) {                                               \
+			text_at(w->RPort, x0, y[3], q ? "[x] Quick format"     \
+						      : "[ ] Quick format",    \
+				24, PEN_TEXT, PEN_BG);                       \
+			text_at(w->RPort, x0, y[4],                          \
+				q ? "    (Verify: full format)"                \
+				: v ? "[x] Verify" : "[ ] Verify",           \
+				26, PEN_TEXT, PEN_BG);                       \
+		}                                                            \
+		if (boot_ok)                                                 \
+			text_at(w->RPort, x0, y[5], b ? "[x] Make bootable"    \
+						      : "[ ] Make bootable",   \
+				24, PEN_TEXT, PEN_BG);                       \
+	} while (0)
+	FMT_DRAW();
+	ActivateGadget(&sg, w, 0); // type the name straight away
+	while (result < 0) {
+		struct IntuiMessage *m;
+		WaitPort(w->UserPort);
+		while ((m = (struct IntuiMessage *)GetMsg(w->UserPort))) {
+			ULONG cls = m->Class;
+			UWORD code = m->Code;
+			struct Gadget *g = (struct Gadget *)m->IAddress;
+			int id = -1;
+			ReplyMsg((struct Message *)m);
+			if (cls == IDCMP_GADGETUP)
+				id = g->GadgetID == ID_STR
+					     ? (code == ESC_CODE ? ID_CANCEL : ID_FMT_GO)
+					     : g->GadgetID;
+			else if (cls == IDCMP_RAWKEY)
+				id = code == RAW_RETURN ? ID_FMT_GO
+				     : code == RAW_ESC ? ID_CANCEL
+				     : code == RAW_F   ? ID_FMT_TYPE
+				     : code == RAW_Q && full_ok ? ID_FMT_QUICK
+				     : code == RAW_V2 && full_ok ? ID_FMT_VERIFY
+				     : code == RAW_B && boot_ok ? ID_FMT_BOOT : -1;
+			if (id == ID_FMT_GO)
+				result = 1;
+			else if (id == ID_CANCEL)
+				result = 0;
+			else if (id == ID_FMT_TYPE)
+				t = t + 1 < ntypes ? t + 1 : 0;
+			else if (id == ID_FMT_QUICK)
+				q = !q;
+			else if (id == ID_FMT_VERIFY && !q)
+				v = !v;
+			else if (id == ID_FMT_BOOT)
+				b = !b;
+			if (id >= ID_FMT_TYPE && id <= ID_FMT_BOOT && result < 0)
+				FMT_DRAW();
+		}
+		if (result == 1) // Esc typed into the field (KS1.3), or no name
+			for (i = 0; sbuf[i] || !i; i++)
+				if (!sbuf[0] || sbuf[i] == ESC_CODE
+				    || sbuf[i] == ':' || sbuf[i] == '/') {
+					result = sbuf[0] && sbuf[i] == ESC_CODE ? 0 : -1;
+					if (result < 0) // no name, or ':' or '/'
+						DisplayBeep(w->WScreen);
+					break;
+				}
+	}
+#undef FMT_DRAW
+	drain(w);
+	close_dialog(w, parent);
+	if (result) {
+		for (i = 0; i < max - 1 && sbuf[i]; i++)
+			name[i] = (char)sbuf[i];
+		name[i] = 0;
+		*type = t;
+		*quick = full_ok ? q : 1;
+		*verify = v && !*quick;
+		*boot = boot_ok && b;
+	}
+	return result;
+}
+
 // ---- Replace? (change replace-existing) -----------------------------------------
 
 #define ID_REPL_YES 32

@@ -31,6 +31,8 @@
 #include "fm_icons.h"
 #include "fm_doslist.h"
 #include "fm_diskcopy.h"
+#include <dos/dosextens.h>
+extern struct DosLibrary *DOSBase; // (fm_sys.c)
 
 #include <exec/types.h>
 #include <exec/memory.h>
@@ -91,6 +93,7 @@ static struct fm_cmd_def cmds[] = {
 	SEP(FM_MENU_FILE),
 	{ FM_CMD_CLI_HERE,     FM_MENU_FILE, 'E', FM_NEED_DIR, "CLI Here" },
 	{ FM_CMD_DISKCOPY,     FM_MENU_FILE, 0,   0,           "Disk Copy..." },
+	{ FM_CMD_FORMAT,       FM_MENU_FILE, 0,   0,           "Format..." },
 	SEP(FM_MENU_FILE),
 	{ FM_CMD_ATTRS,        FM_MENU_FILE, 'I', FM_NEED_SEL, "Attributes..." },
 	{ FM_CMD_PROPS,        FM_MENU_FILE, 'S', 0,           "Properties..." },
@@ -207,6 +210,8 @@ int fm_cmd_enabled(int cmd, const struct fm_ui_state *st) {
 			return fm_hist_can(1);
 		if (cmd == FM_CMD_DISKCOPY) // the tree's selection is a floppy
 			return st->floppy;
+		if (cmd == FM_CMD_FORMAT) // ... or a drive Format can work on
+			return st->fmt;
 		// At the computer root with nothing selected, Rename renames the
 		// computer itself.
 		if (cmd == FM_CMD_RENAME && st->selected == 0 && !st->has_dir)
@@ -836,8 +841,9 @@ static void tb_update(void);
 static void update_floppy(void) {
 	struct fm_drive_dev dd;
 	char dev[FM_MAX_DEV];
-	state.floppy = (UBYTE)(fm_tree_node_drive(fm_tree_selected_node(), dev)
-			       && fm_doslist_drive_dev(dev, &dd));
+	int drive = fm_tree_node_drive(fm_tree_selected_node(), dev);
+	state.floppy = (UBYTE)(drive && fm_doslist_drive_dev(dev, &dd));
+	state.fmt = (UBYTE)(drive && fm_doslist_format_dev(dev, &dd));
 }
 
 static void navigate(void) {
@@ -2291,6 +2297,7 @@ static int banding;    // a rubber-band selection is in progress
 // the missing disk ("Please insert volume ..."). Not during a drag, band
 // or divider move: the check waits until it ends.
 static int vol_pending;
+static char fmt_select[FM_MAX_NAME + 2]; // a formatted volume to show (Format)
 
 static void volume_check(void) {
 	static char added[FM_MAX_NAME], removed[FM_MAX_NAME];
@@ -2302,6 +2309,12 @@ static void volume_check(void) {
 	}
 	vol_pending = 0;
 	r = merge_volumes(added, removed);
+	if (fmt_select[0] && fm_tree_select_path(fmt_select)) {
+		fmt_select[0] = 0; // a disk just formatted: show it
+		fm_tree_draw();
+		navigate();
+		return;
+	}
 	if (!r)
 		return;
 	if (keep_op_msg)
@@ -3632,6 +3645,8 @@ done:
 // Asks From / To / Verify, then fm_diskcopy does the work; its questions
 // come back here as requesters and its tracks as the progress dialog.
 
+// The computer's drives for Disk Copy and Format (one at a time).
+static struct fm_root drv_roots[16];
 static struct fm_progress dc_pr;
 static char dc_item[40];
 
@@ -3753,7 +3768,7 @@ static int dc_ask(void *user, int what, const char *drive, const char *name,
 static void cmd_diskcopy(UWORD node) {
 	static char names[8][FM_MAX_DEV], label[8][40];
 	static const char *lp[8];
-	static struct fm_root r[16];
+	struct fm_root *r = drv_roots; // (shared with Format)
 	static struct fm_drive_dev s, d;
 	char dev[FM_MAX_DEV];
 	struct fm_dc_ui u;
@@ -3854,6 +3869,188 @@ static void cmd_diskcopy(UWORD node) {
 	after_op();
 }
 
+// ---- Format (change format-disk) ------------------------------------------------
+// The card, a confirmation (typing the volume's name for anything but a
+// floppy), then fm_format; a full format shows its tracks as progress.
+// The boot disk is refused before the card and again just before writing.
+
+static int fmt_step(void *user, ULONG done, ULONG total, int verifying) {
+	(void)user;
+	fm_bat(dc_item, sizeof(dc_item));
+	fm_bs(verifying ? "Verifying track " : "Formatting track ");
+	fm_bn((LONG)done);
+	dc_pr.item = dc_item;
+	dc_pr.bytes_done = 0;
+	dc_pr.items_done = done;
+	dc_pr.items_total = total;
+	return dc_pr.update ? dc_pr.update(&dc_pr) : 0;
+}
+
+// The boot disk is in dev's drive: say so (op_msg) and return 1.
+static int fmt_refuse_boot(const struct fm_drive_dev *fd, const char *dev) {
+	static char vol[FM_MAX_NAME];
+	if (!fm_doslist_boot_disk(fd->handler, vol))
+		return 0;
+	(fm_bat(op_msg, sizeof(op_msg)), fm_bs("Format: "), fm_bs(dev),
+	 fm_bs(": is the boot disk ("), fm_bs(vol), fm_bs(")"));
+	keep_op_msg = 1; // (a disk put back just now shows as inserted)
+	return 1;
+}
+
+static void cmd_format(UWORD node) {
+	static const ULONG dos_types[6] = { 0x444F5300UL, 0x444F5301UL,
+					    0x444F5302UL, 0x444F5303UL,
+					    0x444F5304UL, 0x444F5305UL };
+	static const char *const dos_names[6] = {
+		"OFS", "FFS", "OFS International", "FFS International",
+		"OFS Dir cache", "FFS Dir cache" };
+	static char vol[FM_MAX_NAME], name[32], drive[48], typed[32], l1[64],
+		l2[64], other[16];
+	static const char *tn[6];
+	static ULONG tv[6];
+	struct fm_root *r = drv_roots; // (shared with Disk Copy)
+	static struct fm_drive_dev fd;
+	char dev[FM_MAX_DEV];
+	struct fm_fmt_ui u;
+	int dosv = DOSBase->dl_lib.lib_Version, n = 0, i, t = 0, quick,
+	    verify = 1, boot = 0, err, nr, has_vol = 0, state = FM_DISK_NONE;
+
+	if (!fm_tree_node_drive(node, dev) || !fm_doslist_format_dev(dev, &fd)) {
+		(fm_bat(op_msg, sizeof(op_msg)), fm_bs("Format: not a drive that can be formatted"));
+		return;
+	}
+	if (fmt_refuse_boot(&fd, dev))
+		return;
+	// The file systems offered: the AmigaDOS family the system has (1.3:
+	// OFS on floppies, the partition's own type elsewhere), or a
+	// partition's own other file system.
+	if ((fd.dostype >> 8) == 0x444F53UL && (fd.floppy || dosv >= 36)) {
+		int max = dosv >= 39 ? 6 : dosv >= 36 ? 4 : 1;
+		for (i = 0; i < max; i++) {
+			tn[n] = dos_names[i];
+			tv[n++] = dos_types[i];
+		}
+	} else {
+		ULONG d = fd.dostype;
+		for (i = 0; i < 3; i++) {
+			char c = (char)(d >> (24 - 8 * i));
+			other[i] = c >= ' ' && c < 127 ? c : '?';
+		}
+		other[3] = (char)('0' + (d & 15));
+		other[4] = 0;
+		tn[0] = (fd.dostype & 0xFFFFFF00UL) == 0x444F5300UL
+			&& (fd.dostype & 0xFF) < 6 ? dos_names[fd.dostype & 0xFF]
+						   : other;
+		tv[n++] = fd.dostype;
+	}
+	for (i = 0; i < n; i++)
+		if (tv[i] == fd.dostype)
+			t = i;
+	nr = fm_provider_computer(r, 16);
+	for (i = 0; i < nr; i++)
+		if (fm_name_cmp(r[i].dev, dev) == 0) {
+			state = r[i].state;
+			if (state == FM_DISK_OK) {
+				memcpy(vol, r[i].name, FM_MAX_NAME);
+				has_vol = 1;
+			}
+			break;
+		}
+	(fm_bat(drive, sizeof(drive)), fm_bs(dev), fm_bs(": ("),
+	 fm_bs(has_vol ? vol : fm_disk_state_text(state)), fm_bs(")"));
+	memcpy(name, "Empty", 6);
+	quick = has_vol; // a DOS disk: quick by default; anything else: full
+	if (!fm_ask_format(win, drive, name, sizeof(name), tn, n, &t, &quick,
+			   &verify, &boot, fd.floppy, fd.floppy))
+		return;
+	if (fd.floppy) {
+		(fm_bat(l1, sizeof(l1)), fm_bs("Format "), fm_bs(drive),
+		 fm_bs("? All on it is lost."));
+		(fm_bat(l2, sizeof(l2)),
+		 fm_bs(quick ? "" : "Stopping half-way leaves it unformatted."));
+		if (!fm_confirm(win, l1, l2, "Format", "Cancel"))
+			return;
+	} else { // a partition: its name typed to confirm
+		const char *want = has_vol ? vol : dev;
+		(fm_bat(l1, sizeof(l1)), fm_bs("Type \""), fm_bs(want),
+		 fm_bs("\" to format "), fm_bs(dev), fm_bs(":"));
+		typed[0] = 0;
+		if (!fm_ask_string(win, "Format", l1, typed, sizeof(typed))
+		    || fm_name_cmp(typed, want) != 0) {
+			(fm_bat(op_msg, sizeof(op_msg)), fm_bs("Format cancelled: the name did not match"));
+			return;
+		}
+	}
+	// Once more just before writing: the disk may have been swapped.
+	if (!fm_doslist_format_dev(dev, &fd) || fmt_refuse_boot(&fd, dev))
+		return;
+	fm_find_stop();
+	if (has_vol && cur_path[0]) { // the pane must not be on that disk
+		int l = (int)strlen(vol), k;
+		for (k = 0; k < l && fm_lower((UBYTE)cur_path[k])
+					     == fm_lower((UBYTE)vol[k]); k++)
+			;
+		if (k == l && cur_path[l] == ':') {
+			fm_tree_select_path("");
+			fm_tree_draw();
+			navigate();
+		}
+	}
+	fm_notify_watch(""); // nothing held on that disk
+	busy(1);
+	memset(&dc_pr, 0, sizeof(dc_pr));
+	if (!quick)
+		fm_progress_begin(&dc_pr, win, "Format", fd.cyls * fd.heads, 0);
+	u.step = fmt_step;
+	u.user = 0;
+	err = fm_format(&fd, name, tv[t],
+			(quick ? FM_FMT_QUICK : 0) | (verify ? FM_FMT_VERIFY : 0)
+				| (boot ? FM_FMT_BOOT : 0),
+			&u);
+	if (!quick)
+		fm_progress_end(&dc_pr);
+	busy(0);
+	drain_main_input();
+	fm_bat(op_msg, sizeof(op_msg));
+	if (!err) {
+		fm_bs("Formatted ");
+		fm_bs(dev);
+		fm_bs(": as ");
+		fm_bs(name);
+		if (fm_diskcopy_left_alone())
+			fm_bs(" - reinsert it to use it");
+		(fm_bat(fmt_select, sizeof(fmt_select)), fm_bs(name), fm_bs(":"));
+	} else {
+		fm_bs("Format: ");
+		fm_bs(dev);
+		fm_bs(": ");
+		if (err == FM_ERR_CANCEL)
+			fm_bs(quick ? "cancelled" : "cancelled, the disk is not formatted");
+		else if (err == FM_ERR_PROT)
+			fm_bs("the disk is write-protected");
+		else if (err == FM_ERR_NOTFOUND)
+			fm_bs("no disk (or it was changed)");
+		else if (err == FM_ERR_INUSE)
+			fm_bs("busy - take the disk out and put it back");
+		else if (err == FM_ERR_IO && fm_format_bad_track() != (ULONG)-1) {
+			fm_bs("track ");
+			fm_bn((LONG)fm_format_bad_track());
+			fm_bs(" failed");
+		} else if (err == FM_ERR_IO)
+			fm_bs("the file system could not set it up");
+		else
+			fm_bs(fm_err_text(err));
+	}
+	fm_volwatch_event(); // the drive is back with DOS: follow it
+	keep_op_msg = 1;
+	after_op();
+	if (fmt_select[0] && fm_tree_select_path(fmt_select)) {
+		fmt_select[0] = 0;
+		fm_tree_draw();
+		navigate();
+	}
+}
+
 // Right button over the tree: Rename (the computer root only) and Properties
 // for the node under the pointer. Like Explorer, this does not navigate: the
 // commands act on that node, not on the pane's selection - which is why the
@@ -3900,19 +4097,21 @@ static void props_drive(const char *path, UWORD node) {
 }
 
 static int tree_menu_on(UWORD node, WORD mx, WORD my) {
-	static UBYTE tc[20];
-	static const char *labels[20];
+	static UBYTE tc[24];
+	static const char *labels[24];
 	static char path[FM_MAX_PATH];
-	UBYTE enabled[20];
+	UBYTE enabled[24];
 	struct fm_entry e;
 	const struct fm_provider_ops *p;
 	int i, n = 0, pick, l, kind, native, quit = 0;
-	int nodisk = fm_tree_node_disk(node), floppy;
-	{ // a floppy drive or its disk: Disk Copy (change disk-copy)
+	int nodisk = fm_tree_node_disk(node), floppy, fmt;
+	{ // a floppy drive or its disk: Disk Copy (change disk-copy); a drive
+	  // Format can work on (change format-disk)
 		struct fm_drive_dev dd;
 		char dev[FM_MAX_DEV];
-		floppy = fm_tree_node_drive(node, dev)
-			 && fm_doslist_drive_dev(dev, &dd);
+		int drive = fm_tree_node_drive(node, dev);
+		floppy = drive && fm_doslist_drive_dev(dev, &dd);
+		fmt = drive && fm_doslist_format_dev(dev, &dd);
 	}
 
 	fm_tree_node_path(node, path);
@@ -3926,10 +4125,12 @@ static int tree_menu_on(UWORD node, WORD mx, WORD my) {
 		ADD(FM_CMD_RENAME);
 		ADD(FM_CMD_NONE);
 	} else if (nodisk) {
-		if (floppy) { // a drive without a disk: Disk Copy and what it is
+		if (floppy) // a drive without a usable disk: Disk Copy,
 			ADD(FM_CMD_DISKCOPY);
-			ADD(FM_CMD_NONE);
-		}
+		if (fmt)    // Format,
+			ADD(FM_CMD_FORMAT);
+		if (n && tc[n - 1] != FM_CMD_NONE)
+			ADD(FM_CMD_NONE); // and what it is
 	} else {
 		ADD(FM_CMD_OPEN);
 		ADD(FM_CMD_NONE);
@@ -3956,10 +4157,12 @@ static int tree_menu_on(UWORD node, WORD mx, WORD my) {
 			ADD(FM_CMD_CLI_HERE);
 			ADD(FM_CMD_NONE);
 		}
-		if (kind == 1 && floppy) {
+		if (kind == 1 && floppy)
 			ADD(FM_CMD_DISKCOPY);
+		if (kind == 1 && fmt)
+			ADD(FM_CMD_FORMAT);
+		if (tc[n - 1] != FM_CMD_NONE)
 			ADD(FM_CMD_NONE);
-		}
 	}
 	ADD(FM_CMD_PROPS);
 #undef ADD
@@ -3981,6 +4184,10 @@ static int tree_menu_on(UWORD node, WORD mx, WORD my) {
 	switch (tc[pick]) {
 	case FM_CMD_DISKCOPY:
 		cmd_diskcopy(node);
+		return 0;
+	case FM_CMD_FORMAT:
+		cmd_format(node);
+		draw_status(); // (a refusal says why there)
 		return 0;
 	case FM_CMD_OPEN: // show it in the pane, as a click would
 		if (fm_tree_select_path(path)) {
@@ -4242,6 +4449,10 @@ static int dispatch_cmd(int cmd) {
 		break;
 	case FM_CMD_PROPS:
 		cmd_props();
+		break;
+	case FM_CMD_FORMAT:
+		cmd_format(fm_tree_selected_node());
+		draw_status(); // (a refusal says why there)
 		break;
 	case FM_CMD_DISKCOPY:
 		cmd_diskcopy(fm_tree_selected_node());

@@ -63,6 +63,8 @@ struct fm_drive_dev {
 	ULONG heads, secs;       // surfaces, blocks per track
 	ULONG block;             // bytes per block (512)
 	struct MsgPort *handler; // its file system, NULL if not running
+	ULONG dostype;           // its DosEnvec DOS type ("DOS\0" if none)
+	UBYTE floppy;            // a floppy drive (fm_doslist_drive_dev's kind)
 };
 // dev ("DF0", no ':') if it is a floppy drive Disk Copy can use: a
 // FileSysStartupMsg naming an exec device, and a floppy's geometry (2
@@ -72,6 +74,16 @@ int fm_doslist_drive_dev(const char *dev, struct fm_drive_dev *out);
 // The drives fm_doslist_drive_dev accepts, in DOS list order (at most
 // max); returns the count.
 int fm_doslist_floppies(char name[][FM_DEV_NAME], int max);
+// dev if Format can work on it (change format-disk): a floppy as
+// fm_doslist_drive_dev, or another disk drive behind an exec device with
+// a DosEnvec (a hard-disk partition, RAD:). Not RAM:, CDs, network file
+// systems or emulator host folders. Returns 1 and fills out. Reads no disk.
+int fm_doslist_format_dev(const char *dev, struct fm_drive_dev *out);
+// 1 if the volume now in the drive served by handler is the one SYS: is
+// assigned to: the disk the system booted from. By volume, not by drive:
+// with that disk taken out, the drive is no boot disk. name (may be NULL,
+// FM_MAX_NAME bytes) gets the volume's name. Reads no disk, no requester.
+int fm_doslist_boot_disk(struct MsgPort *handler, char *name);
 // The disk of the file system at handler: FM_DISK_OK when it has a
 // mounted volume, else as fm_doslist_empty_drives says (ACTION_DISK_INFO;
 // no disk is read). FM_DISK_BUSY is an AmigaDOS disk it has not mounted -
@@ -83,6 +95,9 @@ int fm_doslist_handler_disk(struct MsgPort *handler);
 // lacks): Res1, or 0 if port is NULL. *res2 (may be NULL) gets Res2.
 LONG fm_doslist_packet(struct MsgPort *port, LONG type, LONG arg1,
 		       LONG *res2);
+// The same with a second argument (ACTION_FORMAT: name and DOS type).
+LONG fm_doslist_packet2(struct MsgPort *port, LONG type, LONG arg1,
+			LONG arg2, LONG *res2);
 
 // Test builds (FM_REPORT): one line per device node with what it reports
 // (device, unit, DosType, handler) and the kind chosen.

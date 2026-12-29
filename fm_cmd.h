@@ -51,6 +51,7 @@ enum fm_cmd {
 	FM_CMD_ABOUT,
 	FM_CMD_DISKCOPY,  // File > Disk Copy... (change disk-copy; kept last
 			  // so the numbers before it do not move)
+	FM_CMD_FORMAT,    // File > Format... (change format-disk)
 	FM_CMD_COUNT
 };
 
@@ -91,4 +92,5 @@ struct fm_ui_state {
 	UBYTE dirs_first; // drawers grouped before files
 	UBYTE floppy;   // the tree's selection is a floppy drive or its disk
 	UBYTE clip;     // the clipboard holds entries (change ui-polish)
+	UBYTE fmt;      // the tree's selection is a drive Format can work on
 };
