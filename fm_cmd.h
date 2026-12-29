@@ -49,6 +49,8 @@ enum fm_cmd {
 	// Help
 	FM_CMD_KEYS,
 	FM_CMD_ABOUT,
+	FM_CMD_DISKCOPY,  // File > Disk Copy... (change disk-copy; kept last
+			  // so the numbers before it do not move)
 	FM_CMD_COUNT
 };
 
@@ -86,4 +88,5 @@ struct fm_ui_state {
 	UBYTE sort;     // FM_CMD_SORT_NONE / _NAME / _SIZE / _DATE / _TYPE
 	UBYTE sort_rev; // descending
 	UBYTE dirs_first; // drawers grouped before files
+	UBYTE floppy;   // the tree's selection is a floppy drive or its disk
 };

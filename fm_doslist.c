@@ -387,27 +387,156 @@ static int is_disk_drive(struct DosList *d) {
 	return l > 7 && has_ci(dev + l - 7, ".device");
 }
 
-// What the handler at port says about its disk: id_DiskType from
-// ACTION_DISK_INFO, sent the way DoPkt does (which 1.3 lacks), replying
-// to this process's own port. -2 when the packet failed.
-static LONG disk_type(struct MsgPort *port) {
+// A packet sent the way DoPkt does (which 1.3 lacks), replying to this
+// process's own port.
+LONG fm_doslist_packet(struct MsgPort *port, LONG type, LONG arg1,
+		       LONG *res2) {
 	static struct StandardPacket sp __attribute__((aligned(4)));
-	static struct InfoData id __attribute__((aligned(4)));
 	struct Process *me = (struct Process *)FindTask(0);
 	struct MsgPort *reply = &me->pr_MsgPort;
+	APTR old;
 
+	if (!port)
+		return 0;
+	// A file system that looks at its disk because of this packet puts
+	// up its requesters ("Not a DOS disk in unit 0") on the sender's
+	// window: none for these (change disk-copy).
+	old = fm_sys_quiet();
 	memset(&sp, 0, sizeof(sp));
-	memset(&id, 0, sizeof(id));
 	sp.sp_Msg.mn_Node.ln_Name = (char *)&sp.sp_Pkt;
 	sp.sp_Msg.mn_ReplyPort = reply;
 	sp.sp_Pkt.dp_Link = &sp.sp_Msg;
 	sp.sp_Pkt.dp_Port = reply;
-	sp.sp_Pkt.dp_Type = ACTION_DISK_INFO;
-	sp.sp_Pkt.dp_Arg1 = (LONG)((ULONG)&id >> 2);
+	sp.sp_Pkt.dp_Type = type;
+	sp.sp_Pkt.dp_Arg1 = arg1;
 	PutMsg(port, &sp.sp_Msg);
 	WaitPort(reply);
 	GetMsg(reply);
-	return sp.sp_Pkt.dp_Res1 ? id.id_DiskType : -2;
+	fm_sys_loud(old);
+	if (res2)
+		*res2 = sp.sp_Pkt.dp_Res2;
+	return sp.sp_Pkt.dp_Res1;
+}
+
+// What the handler at port says about its disk: id_DiskType from
+// ACTION_DISK_INFO. -2 when the packet failed.
+static LONG disk_type(struct MsgPort *port) {
+	static struct InfoData id __attribute__((aligned(4)));
+	memset(&id, 0, sizeof(id));
+	return fm_doslist_packet(port, ACTION_DISK_INFO,
+				 (LONG)((ULONG)&id >> 2), 0)
+		       ? id.id_DiskType : -2;
+}
+
+// ---- floppy drives as devices (change disk-copy) -------------------------------
+
+// Called under Forbid with a device node: 1 and *out for a floppy drive.
+static int floppy_of(struct DosList *d, struct fm_drive_dev *out) {
+	struct DeviceNode *dn = (struct DeviceNode *)d;
+	struct FileSysStartupMsg *fs;
+	struct drive_info di;
+	ULONG *env;
+
+	if (d->dol_Type != FM_DOSL_DEVICE || !is_disk_drive(d))
+		return 0;
+	drive_info_of(d, &di); // a floppy by its driver, not just its shape
+	if (classify(&di) != FM_DRIVE_FLOPPY)
+		return 0;
+	fs = (struct FileSysStartupMsg *)addr_of(dn->dn_Startup);
+	env = (ULONG *)addr_of(fs->fssm_Environ);
+	if (env[DE_TABLESIZE] < DE_UPPERCYL || env[DE_TABLESIZE] >= 64)
+		return 0;
+	if (env[DE_NUMHEADS] != 2 || env[DE_SIZEBLOCK] != 128
+	    || (env[DE_BLKSPERTRACK] != 11 && env[DE_BLKSPERTRACK] != 22)
+	    || env[DE_UPPERCYL] < env[DE_LOWCYL]
+	    || env[DE_UPPERCYL] - env[DE_LOWCYL] + 1 != 80)
+		return 0;
+	copy_bstr(d->dol_Name, out->name, FM_DEV_NAME);
+	bstr_ok(fs->fssm_Device, out->device, (int)sizeof(out->device));
+	out->unit = fs->fssm_Unit;
+	out->flags = fs->fssm_Flags;
+	out->low_cyl = env[DE_LOWCYL];
+	out->cyls = env[DE_UPPERCYL] - env[DE_LOWCYL] + 1;
+	out->heads = env[DE_NUMHEADS];
+	out->secs = env[DE_BLKSPERTRACK];
+	out->block = env[DE_SIZEBLOCK] * 4;
+	out->handler = d->dol_Task;
+	return 1;
+}
+
+int fm_doslist_drive_dev(const char *dev, struct fm_drive_dev *out) {
+	BPTR p;
+	int guard = 0, found = 0;
+	char nm[FM_DEV_NAME];
+
+	if (!DOSBase || !dev || !dev[0])
+		return 0;
+	Forbid();
+	if (fm_doslist_find()) {
+		p = (BPTR)(head_addr >> 2);
+		while (p && guard++ < DOSLIST_MAX_NODES && !found) {
+			struct DosList *d = (struct DosList *)addr_of(p);
+			if (d->dol_Type == FM_DOSL_DEVICE
+			    && copy_bstr(d->dol_Name, nm, FM_DEV_NAME) > 0
+			    && same_ci(nm, dev))
+				found = floppy_of(d, out);
+			p = d->dol_Next;
+		}
+	}
+	Permit();
+	return found;
+}
+
+int fm_doslist_floppies(char name[][FM_DEV_NAME], int max) {
+	struct fm_drive_dev dd;
+	BPTR p;
+	int guard = 0, n = 0;
+
+	if (!DOSBase)
+		return 0;
+	Forbid();
+	if (fm_doslist_find()) {
+		p = (BPTR)(head_addr >> 2);
+		while (p && guard++ < DOSLIST_MAX_NODES && n < max) {
+			struct DosList *d = (struct DosList *)addr_of(p);
+			if (floppy_of(d, &dd))
+				memcpy(name[n++], dd.name, FM_DEV_NAME);
+			p = d->dol_Next;
+		}
+	}
+	Permit();
+	return n;
+}
+
+// id_DiskType to FM_DISK_* for a drive with no volume.
+static UBYTE state_of(LONG t) {
+	return t == ID_NO_DISK_PRESENT || t == -2 ? FM_DISK_NONE
+	       : t == ID_UNREADABLE_DISK	  ? FM_DISK_BAD
+	       : t == ID_NOT_REALLY_DOS || t == ID_KICKSTART_DISK
+		   ? FM_DISK_NOTDOS
+	       // An AmigaDOS type but no volume: the disk is being read (or
+	       // validated), or it is a twin of a mounted disk.
+	       : (t >> 8) == 0x444F53L /* DOS\x */ ? FM_DISK_BUSY
+						    : FM_DISK_NOTDOS;
+}
+
+int fm_doslist_handler_disk(struct MsgPort *handler) {
+	BPTR p;
+	int guard = 0, used = 0;
+
+	if (!DOSBase || !handler)
+		return FM_DISK_NONE;
+	Forbid();
+	if (fm_doslist_find()) {
+		p = (BPTR)(head_addr >> 2);
+		while (p && guard++ < DOSLIST_MAX_NODES && !used) {
+			struct DosList *v = (struct DosList *)addr_of(p);
+			used = v->dol_Type == FM_DOSL_VOLUME && v->dol_Task == handler;
+			p = v->dol_Next;
+		}
+	}
+	Permit();
+	return used ? FM_DISK_OK : state_of(disk_type(handler));
 }
 
 int fm_doslist_empty_drives(char dev[][FM_DEV_NAME], UBYTE state[], int max) {
@@ -444,17 +573,8 @@ int fm_doslist_empty_drives(char dev[][FM_DEV_NAME], UBYTE state[], int max) {
 		}
 	}
 	Permit();
-	for (i = 0; i < n; i++) {
-		LONG t = disk_type(port[i]);
-		state[i] = t == ID_NO_DISK_PRESENT || t == -2 ? FM_DISK_NONE
-			   : t == ID_UNREADABLE_DISK		  ? FM_DISK_BAD
-			   : t == ID_NOT_REALLY_DOS || t == ID_KICKSTART_DISK
-			       ? FM_DISK_NOTDOS
-			   // An AmigaDOS type but no volume yet: the disk is
-			   // being read (or validated); the volume follows.
-			   : (t >> 8) == 0x444F53L /* DOS\x */ ? FM_DISK_BUSY
-								: FM_DISK_NOTDOS;
-	}
+	for (i = 0; i < n; i++)
+		state[i] = state_of(disk_type(port[i]));
 	return n;
 }
 

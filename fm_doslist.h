@@ -54,6 +54,36 @@ int fm_doslist_drive_kind(const char *dev);
 // Returns the count.
 int fm_doslist_empty_drives(char dev[][FM_DEV_NAME], UBYTE state[], int max);
 
+// A floppy drive as an exec device, for Disk Copy (change disk-copy).
+struct fm_drive_dev {
+	char name[FM_DEV_NAME];  // the drive, "DF0"
+	char device[32];         // its exec device, "trackdisk.device"
+	ULONG unit, flags;       // for OpenDevice
+	ULONG low_cyl, cyls;     // first cylinder and how many
+	ULONG heads, secs;       // surfaces, blocks per track
+	ULONG block;             // bytes per block (512)
+	struct MsgPort *handler; // its file system, NULL if not running
+};
+// dev ("DF0", no ':') if it is a floppy drive Disk Copy can use: a
+// FileSysStartupMsg naming an exec device, and a floppy's geometry (2
+// heads, 11 or 22 blocks of 512 bytes, 80 cylinders). Returns 1 and
+// fills out; 0 otherwise. Reads no disk.
+int fm_doslist_drive_dev(const char *dev, struct fm_drive_dev *out);
+// The drives fm_doslist_drive_dev accepts, in DOS list order (at most
+// max); returns the count.
+int fm_doslist_floppies(char name[][FM_DEV_NAME], int max);
+// The disk of the file system at handler: FM_DISK_OK when it has a
+// mounted volume, else as fm_doslist_empty_drives says (ACTION_DISK_INFO;
+// no disk is read). FM_DISK_BUSY is an AmigaDOS disk it has not mounted -
+// on Kickstart 1.3, a twin of a mounted disk: such a file system does not
+// answer ACTION_INHIBIT, so Disk Copy leaves it alone (change disk-copy).
+int fm_doslist_handler_disk(struct MsgPort *handler);
+
+// Send a packet to a handler and wait for its answer (DoPkt, which 1.3
+// lacks): Res1, or 0 if port is NULL. *res2 (may be NULL) gets Res2.
+LONG fm_doslist_packet(struct MsgPort *port, LONG type, LONG arg1,
+		       LONG *res2);
+
 // Test builds (FM_REPORT): one line per device node with what it reports
 // (device, unit, DosType, handler) and the kind chosen.
 void fm_doslist_report_drives(void);

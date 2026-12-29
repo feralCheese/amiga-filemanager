@@ -135,6 +135,15 @@ void fm_mem_free(void *p, ULONG size) {
 		FreeMem(p, size);
 }
 
+void *fm_pool_lend(int id, ULONG *size) {
+	if (id < 0 || id >= FM_POOL_COUNT || !pools[id].base) {
+		*size = 0;
+		return 0;
+	}
+	*size = pools[id].total;
+	return pools[id].base;
+}
+
 const char *fm_pool_name(int id) {
 	return (id >= 0 && id < FM_POOL_COUNT) ? pool_names[id] : "?";
 }

@@ -23,7 +23,8 @@ int fm_ask_string(struct Window *parent, const char *title,
 		  const char *prompt, char *buf, int max);
 
 // Yes/no requester (AutoRequest; on KS1.3 Left-Amiga+V / +B answer it from
-// the keyboard). Returns 1 for yes.
+// the keyboard). Returns 1 for yes. With yes NULL it is a notice with the
+// one button no (returns 0).
 int fm_confirm(struct Window *parent, const char *line1, const char *line2,
 	       const char *yes, const char *no);
 
@@ -41,6 +42,13 @@ int fm_popup(struct Window *parent, WORD x, WORD y,
 // *prot is the starting state and receives the result. Returns 1 on OK.
 int fm_edit_prot(struct Window *parent, const char *title, const char *what,
 		 ULONG avail, ULONG *prot);
+
+// Disk Copy's question (change disk-copy): From and To among names[0..n-1]
+// (a click on either, or F / T, steps to the next), Verify ([x]; a click
+// or V), Copy (Return) or Cancel (Esc). *from, *to, *verify hold the
+// starting choice and receive the result. Returns 1 for Copy.
+int fm_ask_diskcopy(struct Window *parent, const char *const names[], int n,
+		    int *from, int *to, int *verify);
 
 // Properties card: a window of "label: value" lines with an OK button,
 // for information only. Lines can be redrawn while it is open (live

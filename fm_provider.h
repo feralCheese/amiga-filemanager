@@ -198,7 +198,7 @@ enum fm_drive_kind {
 enum fm_disk_state {
 	FM_DISK_OK, FM_DISK_NONE, FM_DISK_NOTDOS, FM_DISK_BAD, FM_DISK_BUSY
 };
-// "No disk", "Not a DOS disk", "Unreadable disk", "Reading disk"; "" for OK.
+// "No disk", "Not a DOS disk", "Unreadable disk", "Not mounted"; "" for OK.
 const char *fm_disk_state_text(int state);
 
 // One child of the computer root (fm_provider_computer).

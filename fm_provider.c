@@ -89,7 +89,9 @@ const char *fm_disk_state_text(int state) {
 	case FM_DISK_NONE:   return "No disk";
 	case FM_DISK_NOTDOS: return "Not a DOS disk";
 	case FM_DISK_BAD:    return "Unreadable disk";
-	case FM_DISK_BUSY:   return "Reading disk";
+	// A DOS disk with no volume of its own: being read or validated, or
+	// a twin of a mounted disk (same name and date; AmigaDOS mounts one).
+	case FM_DISK_BUSY:   return "Not mounted";
 	}
 	return "";
 }

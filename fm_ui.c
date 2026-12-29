@@ -29,6 +29,8 @@
 #include "fm_notify.h"
 #include "fm_hist.h"
 #include "fm_icons.h"
+#include "fm_doslist.h"
+#include "fm_diskcopy.h"
 
 #include <exec/types.h>
 #include <exec/memory.h>
@@ -87,6 +89,7 @@ static struct fm_cmd_def cmds[] = {
 	{ FM_CMD_TEST,         FM_MENU_FILE, 'Y', FM_NEED_ONE, "Test Archive" },
 	SEP(FM_MENU_FILE),
 	{ FM_CMD_CLI_HERE,     FM_MENU_FILE, 'E', FM_NEED_DIR, "CLI Here" },
+	{ FM_CMD_DISKCOPY,     FM_MENU_FILE, 0,   0,           "Disk Copy..." },
 	SEP(FM_MENU_FILE),
 	{ FM_CMD_ATTRS,        FM_MENU_FILE, 'I', FM_NEED_SEL, "Attributes..." },
 	{ FM_CMD_PROPS,        FM_MENU_FILE, 'S', 0,           "Properties..." },
@@ -200,6 +203,8 @@ int fm_cmd_enabled(int cmd, const struct fm_ui_state *st) {
 			return fm_hist_can(-1);
 		if (cmd == FM_CMD_FORWARD)
 			return fm_hist_can(1);
+		if (cmd == FM_CMD_DISKCOPY) // the tree's selection is a floppy
+			return st->floppy;
 		// At the computer root with nothing selected, Rename renames the
 		// computer itself.
 		if (cmd == FM_CMD_RENAME && st->selected == 0 && !st->has_dir)
@@ -570,6 +575,10 @@ static int cur_disk;
 static WORD tree_x, tree_y, tree_w, tree_h, pane_x, pane_w, div_x, status_y;
 static int pane_focus; // 0 = tree has the keyboard, 1 = pane
 static char op_msg[64]; // result of the last operation (status line 2)
+// Disk Copy's result stays on the status line while its drives come back
+// to DOS (they look like disks inserted) until the next command or
+// selection (change disk-copy).
+static int keep_op_msg;
 static ULONG free_kb;  // free space of the current volume
 static int have_free;  // provider reported it
 
@@ -694,6 +703,7 @@ static void draw_status(void) {
 static void selection_changed(void) {
 	ULONG n = fm_pane_selected_count();
 	op_msg[0] = 0;
+	keep_op_msg = 0;
 	state.selected = (UWORD)(n > 0xFFFF ? 0xFFFF : n);
 	sync_menus();
 	draw_status();
@@ -809,8 +819,22 @@ static void busy(int on) {
 
 // The tree selection is the current directory (spec: selecting a tree node
 // navigates the pane).
+#ifdef FM_REPORT // test builds: steps on the CLI (Disk Copy's way back)
+#define UI_TRACE(s) fm_sys_say("ui: " s "\n")
+#else
+#define UI_TRACE(s) ((void)0)
+#endif
 static int nav_from_hist; // navigate() for Back/Forward: no new entry
 static void tb_update(void);
+
+// state.floppy: the tree's selection is a floppy drive (or its disk) that
+// Disk Copy can use (change disk-copy). Reads the DOS list, no disk.
+static void update_floppy(void) {
+	struct fm_drive_dev dd;
+	char dev[FM_MAX_DEV];
+	state.floppy = (UBYTE)(fm_tree_node_drive(fm_tree_selected_node(), dev)
+			       && fm_doslist_drive_dev(dev, &dd));
+}
 
 static void navigate(void) {
 	const struct fm_provider_ops *p;
@@ -820,6 +844,7 @@ static void navigate(void) {
 
 	state.has_dir = (UBYTE)fm_tree_selected_path(cur_path);
 	cur_disk = fm_tree_selected_disk();
+	update_floppy();
 	if (cur_disk)
 		state.has_dir = 0; // nothing to paste into, nothing to create
 	state.selected = 0; // a new directory starts with nothing selected
@@ -880,13 +905,19 @@ static void drain_main_input(void) {
 // is SMART_REFRESH, so what a dialog covered comes back by itself, and an
 // extra repaint made the pane flash once more.)
 static void after_op(void) {
+	UI_TRACE("after_op: tree");
 	if (fm_tree_refresh()) // current directory vanished: tree moved up
 		fm_tree_selected_path(cur_path);
+	UI_TRACE("after_op: tree done");
 	cur_disk = fm_tree_selected_disk();
+	update_floppy();
 	fm_tree_draw();
 	{
-		const struct fm_provider_ops *p =
-			cur_disk ? 0 : fm_provider_for_path(cur_path);
+		// Not at the computer root: "" would be this program's current
+		// directory, and asking it can put up "Not a DOS disk in unit 0"
+		// when its disk was swapped (found with Disk Copy).
+		const struct fm_provider_ops *p = cur_disk || !cur_path[0]
+			? 0 : fm_provider_for_path(cur_path);
 		have_free = p && p->volinfo
 			    && p->volinfo(cur_path, &free_kb, &(ULONG){ 0 }) == 0;
 	}
@@ -896,7 +927,9 @@ static void after_op(void) {
 		fm_pane_open_empty(cur_path);
 		fm_notify_watch("");
 	} else {
+		UI_TRACE("after_op: pane");
 		fm_pane_open(cur_path); // selection is gone with the old listing
+		UI_TRACE("after_op: pane done");
 		fm_notify_watch(cur_path); // the drawer may have moved up
 	}
 	fm_notify_drop(); // our own changes: just re-listed
@@ -2034,12 +2067,20 @@ static void volume_check(void) {
 		return;
 	}
 	vol_pending = 0;
+	UI_TRACE("volume_check");
 	r = fm_tree_refresh_volumes(added, removed);
+	UI_TRACE("volume_check done");
 	if (!r)
 		return;
 	if (cur_disk && !(r & 2)) // "No disk" -> "Not a DOS disk"
 		cur_disk = fm_tree_selected_disk();
-	if (removed[0])
+	if (!(r & 2)) { // a drive may have come or gone
+		update_floppy();
+		sync_menus();
+	}
+	if (keep_op_msg)
+		; // Disk Copy's result stays
+	else if (removed[0])
 		(fm_bat(op_msg, sizeof(op_msg)), fm_bs("Disk removed: "),
 		 fm_bs(removed), fm_bs(":"));
 	else if (added[0])
@@ -3332,6 +3373,235 @@ done:
 	draw_status();
 }
 
+// ---- Disk Copy (change disk-copy) ---------------------------------------------
+// Asks From / To / Verify, then fm_diskcopy does the work; its questions
+// come back here as requesters and its tracks as the progress dialog.
+
+static struct fm_progress dc_pr;
+static char dc_item[40];
+
+static int dc_step(void *user, int phase, ULONG track, ULONG done,
+		   ULONG total) {
+	(void)user;
+	fm_bat(dc_item, sizeof(dc_item));
+#ifdef FM_REPORT
+	if (phase == 3) { // a trace step (test builds)
+		extern const char *fm_dc_trace;
+		fm_bs(fm_dc_trace);
+		dc_pr.item = dc_item;
+		dc_pr.bytes_done = 0;
+		return dc_pr.update ? dc_pr.update(&dc_pr) : 0;
+	}
+#endif
+	fm_bs(phase == 0 ? "Reading" : phase == 1 ? "Writing" : "Verifying");
+	fm_bs(" track ");
+	fm_bn((LONG)track);
+	dc_pr.item = dc_item;
+	dc_pr.bytes_done = 0; // a new line each step
+	dc_pr.items_done = done;
+	dc_pr.items_total = total;
+	return dc_pr.update ? dc_pr.update(&dc_pr) : 0;
+}
+
+static int dc_ask(void *user, int what, const char *drive, const char *name,
+		  ULONG n) {
+	static char l1[64], l2[64];
+	const char *yes = "Continue", *no = "Cancel";
+	(void)user;
+	l1[0] = l2[0] = 0;
+	fm_bat(l1, sizeof(l1));
+	switch (what) {
+	case FM_DC_PLAN:
+		fm_bs("With one drive this copy takes ");
+		fm_bn((LONG)n);
+		fm_bs(n == 1 ? " disk swap." : " disk swaps.");
+		fm_bat(l2, sizeof(l2));
+		fm_bs("The source disk goes in ");
+		fm_bs(drive);
+		fm_bs(": first.");
+		yes = "Start";
+		break;
+	case FM_DC_SOURCE:
+	case FM_DC_TARGET:
+		fm_bs(what == FM_DC_SOURCE ? "Insert the SOURCE disk in "
+					   : "Insert the TARGET disk in ");
+		fm_bs(drive);
+		fm_bs(":");
+		if (what == FM_DC_TARGET)
+			(fm_bat(l2, sizeof(l2)), fm_bs("Its contents will be replaced."));
+		break;
+	case FM_DC_WRONG:
+		fm_bs("This is not the source disk.");
+		fm_bat(l2, sizeof(l2));
+		fm_bs("Insert the source disk in ");
+		fm_bs(drive);
+		fm_bs(":");
+		break;
+	case FM_DC_SAME:
+		fm_bs("The disk in ");
+		fm_bs(drive);
+		fm_bs(": was not changed.");
+		(fm_bat(l2, sizeof(l2)), fm_bs("Swap the disks, then continue."));
+		break;
+	case FM_DC_OVERWRITE:
+		fm_bs("Overwrite the disk '");
+		fm_bs(name);
+		fm_bs("' in ");
+		fm_bs(drive);
+		fm_bs(":?");
+		(fm_bat(l2, sizeof(l2)), fm_bs("Everything on it will be lost."));
+		yes = "Overwrite";
+		break;
+	case FM_DC_PROTECTED:
+		fm_bs("The disk in ");
+		fm_bs(drive);
+		fm_bs(": is write-protected.");
+		(fm_bat(l2, sizeof(l2)), fm_bs("Unprotect it, or insert another disk."));
+		yes = "Retry";
+		break;
+	case FM_DC_READERR:
+		fm_bs("Track ");
+		fm_bn((LONG)n);
+		fm_bs(" of the disk in ");
+		fm_bs(drive);
+		fm_bs(": cannot be read.");
+		yes = "Retry";
+		no = "Give up";
+		break;
+	case FM_DC_SKIP:
+		fm_bs("Skip track ");
+		fm_bn((LONG)n);
+		fm_bs("?");
+		(fm_bat(l2, sizeof(l2)), fm_bs("It is written empty on the target."));
+		yes = "Skip";
+		break;
+	case FM_DC_WRITEERR:
+		fm_bs("Track ");
+		fm_bn((LONG)n);
+		fm_bs(" cannot be written to ");
+		fm_bs(drive);
+		fm_bs(":.");
+		yes = "Retry";
+		break;
+	case FM_DC_VERIFYERR:
+		fm_bs("Track ");
+		fm_bn((LONG)n);
+		fm_bs(" in ");
+		fm_bs(drive);
+		fm_bs(": reads back differently.");
+		yes = "Write again";
+		break;
+	}
+	return fm_confirm(win, l1, l2[0] ? l2 : 0, yes, no);
+}
+
+static void cmd_diskcopy(UWORD node) {
+	static char names[8][FM_MAX_DEV], label[8][40];
+	static const char *lp[8];
+	static struct fm_root r[16];
+	static struct fm_drive_dev s, d;
+	char dev[FM_MAX_DEV];
+	struct fm_dc_ui u;
+	ULONG written = 0;
+	int n = fm_doslist_floppies(names, 8), nr, i, j, from = 0, to = 0;
+	int verify = 0, err, l;
+
+	if (n <= 0) {
+		(fm_bat(op_msg, sizeof(op_msg)), fm_bs("Disk Copy: no floppy drive"));
+		return;
+	}
+	nr = fm_provider_computer(r, 16);
+	for (i = 0; i < n; i++) { // "DF0: Workbench1.3", "DF1: (No disk)"
+		fm_bat(label[i], sizeof(label[i]));
+		fm_bs(names[i]);
+		fm_bs(":");
+		for (j = 0; j < nr; j++)
+			if (fm_name_cmp(r[j].dev, names[i]) == 0) {
+				fm_bs(" ");
+				if (r[j].state != FM_DISK_OK) {
+					fm_bs("(");
+					fm_bs(fm_disk_state_text(r[j].state));
+					fm_bs(")");
+				} else
+					fm_bs(r[j].name);
+				break;
+			}
+		lp[i] = label[i];
+	}
+	if (fm_tree_node_drive(node, dev))
+		for (i = 0; i < n; i++)
+			if (fm_name_cmp(names[i], dev) == 0)
+				from = i;
+	to = n > 1 ? (from + 1) % n : from;
+	if (!fm_ask_diskcopy(win, lp, n, &from, &to, &verify))
+		return;
+	if (!fm_doslist_drive_dev(names[from], &s)
+	    || !fm_doslist_drive_dev(names[to], &d))
+		return;
+	fm_find_stop();
+	// The pane must not be on either disk: one of them changes under it,
+	// and reading it afterwards could ask for a volume that is gone.
+	for (l = 0; cur_path[l] && cur_path[l] != ':'; l++)
+		;
+	for (j = 0; cur_path[0] && j < nr; j++)
+		if ((fm_name_cmp(r[j].dev, names[from]) == 0
+		     || fm_name_cmp(r[j].dev, names[to]) == 0)
+		    && (int)strlen(r[j].name) == l
+		    && strncmp(r[j].name, cur_path, (unsigned long)l) == 0) {
+			fm_tree_select_path("");
+			fm_tree_draw();
+			navigate();
+			break;
+		}
+	fm_notify_watch(""); // nothing held on the floppies
+	busy(1);
+	memset(&dc_pr, 0, sizeof(dc_pr));
+	fm_progress_begin(&dc_pr, win, "Disk Copy", s.cyls * s.heads, 0);
+	u.ask = dc_ask;
+	u.step = dc_step;
+	u.user = 0;
+	err = fm_diskcopy(&s, from == to ? &s : &d, verify, &u, &written);
+	UI_TRACE("diskcopy returned");
+	fm_progress_end(&dc_pr);
+	busy(0);
+	drain_main_input();
+	fm_bat(op_msg, sizeof(op_msg));
+	if (!err) {
+		fm_bs("Copied ");
+		fm_bs(names[from]);
+		fm_bs(": to ");
+		fm_bs(names[to]);
+		fm_bs(":");
+		if (fm_diskcopy_left_alone()) { // 1.3 did not let go of a drive
+			fm_bs(" - reinsert ");
+			fm_bs(names[to]);
+			fm_bs(": to use it");
+		}
+	} else if (written) {
+		static char w1[48];
+		fm_bat(w1, sizeof(w1));
+		fm_bs("Disk Copy stopped: the disk in ");
+		fm_bs(names[to]);
+		fm_bs(":");
+		fm_confirm(win, w1, "is incomplete. Copy it again or format it.",
+			   0, "OK");
+		fm_bat(op_msg, sizeof(op_msg));
+		fm_bs("Disk Copy stopped: ");
+		fm_bs(names[to]);
+		fm_bs(": is incomplete");
+	} else if (err == FM_ERR_CANCEL) {
+		fm_bs("Disk Copy cancelled");
+	} else {
+		fm_bs("Disk Copy: ");
+		fm_bs(err == FM_ERR_NOTSUP ? "the drives differ" : fm_err_text(err));
+	}
+	UI_TRACE("diskcopy: message");
+	fm_volwatch_event(); // both drives are back with DOS: follow them
+	keep_op_msg = 1;
+	after_op();
+	UI_TRACE("diskcopy: done");
+}
+
 // Right button over the tree: Rename (the computer root only) and Properties
 // for the node under the pointer. Like Explorer, this does not navigate: the
 // commands act on that node, not on the pane's selection - which is why the
@@ -3385,7 +3655,13 @@ static int tree_menu_on(UWORD node, WORD mx, WORD my) {
 	struct fm_entry e;
 	const struct fm_provider_ops *p;
 	int i, n = 0, pick, l, kind, native, quit = 0;
-	int nodisk = fm_tree_node_disk(node);
+	int nodisk = fm_tree_node_disk(node), floppy;
+	{ // a floppy drive or its disk: Disk Copy (change disk-copy)
+		struct fm_drive_dev dd;
+		char dev[FM_MAX_DEV];
+		floppy = fm_tree_node_drive(node, dev)
+			 && fm_doslist_drive_dev(dev, &dd);
+	}
 
 	fm_tree_node_path(node, path);
 	l = (int)strlen(path);
@@ -3398,7 +3674,10 @@ static int tree_menu_on(UWORD node, WORD mx, WORD my) {
 		ADD(FM_CMD_RENAME);
 		ADD(FM_CMD_NONE);
 	} else if (nodisk) {
-		; // a drive without a disk: only what it is
+		if (floppy) { // a drive without a disk: Disk Copy and what it is
+			ADD(FM_CMD_DISKCOPY);
+			ADD(FM_CMD_NONE);
+		}
 	} else {
 		ADD(FM_CMD_OPEN);
 		ADD(FM_CMD_NONE);
@@ -3423,6 +3702,10 @@ static int tree_menu_on(UWORD node, WORD mx, WORD my) {
 			ADD(FM_CMD_CLI_HERE);
 			ADD(FM_CMD_NONE);
 		}
+		if (kind == 1 && floppy) {
+			ADD(FM_CMD_DISKCOPY);
+			ADD(FM_CMD_NONE);
+		}
 	}
 	ADD(FM_CMD_PROPS);
 #undef ADD
@@ -3444,6 +3727,9 @@ static int tree_menu_on(UWORD node, WORD mx, WORD my) {
 		return 0;
 	}
 	switch (tc[pick]) {
+	case FM_CMD_DISKCOPY:
+		cmd_diskcopy(node);
+		return 0;
 	case FM_CMD_OPEN: // show it in the pane, as a click would
 		if (fm_tree_select_path(path)) {
 			fm_tree_draw();
@@ -3591,6 +3877,7 @@ static int dispatch_cmd(int cmd) {
 	if (!tree_cmd && !fm_cmd_enabled(cmd, &state))
 		return 0;
 	last_cmd = cmd_label(cmd);
+	keep_op_msg = 0;
 	// A running search holds directory handles: file operations stop it
 	// (view, sort and selection changes may run alongside).
 	if (fm_find_active() && cmd != FM_CMD_SELALL && cmd != FM_CMD_SELNONE
@@ -3655,6 +3942,9 @@ static int dispatch_cmd(int cmd) {
 		break;
 	case FM_CMD_PROPS:
 		cmd_props();
+		break;
+	case FM_CMD_DISKCOPY:
+		cmd_diskcopy(fm_tree_selected_node());
 		break;
 	case FM_CMD_ABOUT:
 		cmd_about();

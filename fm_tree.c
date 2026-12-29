@@ -462,6 +462,17 @@ int fm_tree_node_disk(UWORD n) {
 	return v ? v->state : FM_DISK_NONE;
 }
 
+UWORD fm_tree_selected_node(void) {
+	return selected;
+}
+
+int fm_tree_node_drive(UWORD n, char *dev) {
+	if (n == NONE || n == 0 || nodes[n].parent != 0 || !nodes[n].dev[0])
+		return 0;
+	memcpy(dev, nodes[n].dev, FM_MAX_DEV);
+	return 1;
+}
+
 int fm_tree_selected_disk(void) {
 	return fm_tree_node_disk(selected);
 }

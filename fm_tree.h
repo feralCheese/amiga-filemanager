@@ -109,6 +109,12 @@ int fm_tree_node_disk(UWORD n);
 int fm_tree_selected_disk(void);
 int fm_tree_path_disk(const char *path);
 
+// The selected node, and the drive of a computer-root node n (a volume or
+// a drive without a disk): its name ("DF0", no ':') into dev
+// (FM_MAX_DEV). Returns 0 for other nodes (change disk-copy).
+UWORD fm_tree_selected_node(void);
+int fm_tree_node_drive(UWORD n, char *dev);
+
 // Box node n while its context menu, and the command chosen there, act on
 // it; FM_TREE_NO_NODE takes the box away (change tree-improvements).
 void fm_tree_mark(UWORD n);

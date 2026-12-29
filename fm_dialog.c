@@ -292,7 +292,8 @@ int fm_confirm(struct Window *parent, const char *line1, const char *line2,
 	width = (WORD)(((len1 > len2 ? len1 : len2) + 6) * fw);
 	if (width < 30 * fw)
 		width = (WORD)(30 * fw);
-	return AutoRequest(parent, &body, &pos, &neg, 0, 0, width,
+	// No yes text: one button, a notice (change disk-copy).
+	return AutoRequest(parent, &body, yes ? &pos : 0, &neg, 0, 0, width,
 			   (WORD)(rh * 5 + 20)) ? 1 : 0;
 }
 
@@ -623,6 +624,119 @@ int fm_edit_prot(struct Window *parent, const char *title, const char *what,
 	close_dialog(w, parent);
 	if (result)
 		*prot = bits;
+	return result;
+}
+
+// ---- Disk Copy (change disk-copy) -----------------------------------------------------
+
+#define ID_FROM 20
+#define ID_TO 21
+#define ID_VERIFY 22
+#define DC_COLS 26 // value boxes, in characters
+#define RAW_F 0x23
+#define RAW_T 0x14
+#define RAW_V 0x34
+
+int fm_ask_diskcopy(struct Window *parent, const char *const names[], int n,
+		    int *from, int *to, int *verify) {
+	static struct button bfrom, bto, ok, cancel;
+	static struct Gadget gver;
+	struct NewWindow nw;
+	struct Window *w;
+	WORD x0 = 14, xv, y1, y2, y3, bw, bh;
+	int f = *from, t = *to, v = *verify, result = -1;
+
+	if (n <= 0)
+		return 0;
+	font_metrics();
+	xv = (WORD)(x0 + 6 * fw);
+	bh = (WORD)(rh + 4);
+	bw = (WORD)(10 * fw);
+	y1 = (WORD)(14 + rh + 10);
+	y2 = (WORD)(y1 + bh + 4);
+	y3 = (WORD)(y2 + bh + 8);
+	memset(&nw, 0, sizeof(nw));
+	nw.Width = (WORD)(xv + DC_COLS * fw + x0);
+	if (nw.Width < 37 * fw + 2 * x0) // the line of text above
+		nw.Width = (WORD)(37 * fw + 2 * x0);
+	nw.Height = (WORD)(y3 + rh + 10 + bh + 8);
+	make_button(&bfrom, xv, y1, (WORD)(DC_COLS * fw), bh, "", ID_FROM);
+	make_button(&bto, xv, y2, (WORD)(DC_COLS * fw), bh, "", ID_TO);
+	memset(&gver, 0, sizeof(gver));
+	gver.LeftEdge = x0;
+	gver.TopEdge = y3;
+	gver.Width = (WORD)(26 * fw);
+	gver.Height = rh;
+	gver.Flags = GFLG_GADGHNONE;
+	gver.Activation = GACT_RELVERIFY;
+	gver.GadgetType = GTYP_BOOLGADGET;
+	gver.GadgetID = ID_VERIFY;
+	make_button(&ok, x0, (WORD)(nw.Height - bh - 6), bw, bh, "Copy", ID_OK);
+	make_button(&cancel, (WORD)(nw.Width - bw - x0),
+		    (WORD)(nw.Height - bh - 6), bw, bh, "Cancel", ID_CANCEL);
+	bfrom.g.NextGadget = &bto.g;
+	bto.g.NextGadget = &gver;
+	gver.NextGadget = &ok.g;
+	ok.g.NextGadget = &cancel.g;
+	centre_on_screen(&nw);
+	nw.DetailPen = (UBYTE)-1;
+	nw.BlockPen = (UBYTE)-1;
+	nw.IDCMPFlags = IDCMP_GADGETUP | IDCMP_RAWKEY;
+	nw.Flags = WFLG_DRAGBAR | WFLG_DEPTHGADGET | WFLG_ACTIVATE
+		   | WFLG_SMART_REFRESH | WFLG_NOCAREREFRESH | WFLG_RMBTRAP;
+	nw.FirstGadget = &bfrom.g;
+	nw.Title = (UBYTE *)"Disk Copy";
+	nw.Type = WBENCHSCREEN;
+	w = OpenWindow(&nw);
+	if (!w)
+		return 0;
+	text_at(w->RPort, x0, 14, "Copy a floppy disk, track by track.", 36,
+		PEN_TEXT, PEN_BG);
+	text_at(w->RPort, x0, (WORD)(y1 + 2), "From:", 5, PEN_TEXT, PEN_BG);
+	text_at(w->RPort, x0, (WORD)(y2 + 2), "To:", 5, PEN_TEXT, PEN_BG);
+
+#define DC_DRAW()                                                            	do {                                                                 		text_at(w->RPort, (WORD)(xv + fw), (WORD)(y1 + 2), names[f],  			DC_COLS - 2, PEN_TEXT, PEN_BG);                      		text_at(w->RPort, (WORD)(xv + fw), (WORD)(y2 + 2), names[t],  			DC_COLS - 2, PEN_TEXT, PEN_BG);                      		text_at(w->RPort, x0, y3, v ? "[x] Verify after writing"     					    : "[ ] Verify after writing",    			26, PEN_TEXT, PEN_BG);                               	} while (0)
+
+	DC_DRAW();
+	while (result < 0) {
+		struct IntuiMessage *m;
+		WaitPort(w->UserPort);
+		while ((m = (struct IntuiMessage *)GetMsg(w->UserPort))) {
+			ULONG cls = m->Class;
+			UWORD code = m->Code;
+			struct Gadget *g = (struct Gadget *)m->IAddress;
+			int id = -1;
+			ReplyMsg((struct Message *)m);
+			if (cls == IDCMP_GADGETUP)
+				id = g->GadgetID;
+			else if (cls == IDCMP_RAWKEY)
+				id = code == RAW_RETURN ? ID_OK
+				     : code == RAW_ESC ? ID_CANCEL
+				     : code == RAW_F   ? ID_FROM
+				     : code == RAW_T   ? ID_TO
+				     : code == RAW_V   ? ID_VERIFY : -1;
+			if (id == ID_OK)
+				result = 1;
+			else if (id == ID_CANCEL)
+				result = 0;
+			else if (id == ID_FROM)
+				f = f + 1 < n ? f + 1 : 0;
+			else if (id == ID_TO)
+				t = t + 1 < n ? t + 1 : 0;
+			else if (id == ID_VERIFY)
+				v = !v;
+			if (id >= ID_FROM && result < 0)
+				DC_DRAW();
+		}
+	}
+#undef DC_DRAW
+	drain(w);
+	close_dialog(w, parent);
+	if (result) {
+		*from = f;
+		*to = t;
+		*verify = v;
+	}
 	return result;
 }
 

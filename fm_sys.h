@@ -54,6 +54,12 @@ void *fm_pool_alloc(int id, ULONG size);
 void *fm_mem_alloc(ULONG size);
 void fm_mem_free(void *p, ULONG size);
 
+// The whole of pool id, to borrow while nothing that carves it is running
+// (change disk-copy: Disk Copy's track buffers in the archive codecs'
+// pool, which they set up again at the start of every stream). The
+// contents are lost. Returns the base and *size, or NULL.
+void *fm_pool_lend(int id, ULONG *size);
+
 const char *fm_pool_name(int id);
 ULONG fm_pool_total(int id);
 ULONG fm_pool_used(int id);
