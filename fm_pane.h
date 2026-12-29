@@ -52,10 +52,12 @@ void fm_pane_open_empty(const char *path);
 // cursor are kept; the new listing paints over the old one. Returns 0
 // when there is nothing to re-list (results, still loading, the root).
 int fm_pane_relist(void);
-// Large Icons (change large-icons-view): load one visible entry's icon and
-// repaint it; returns 1 if it did (call while idle), 0 when every visible
-// entry has its icon (or another view is shown). fm_pane_icons_pending()
-// says whether a step would do anything, without loading.
+// Idle work for one visible entry, repainting it: in Icons and Large Icons
+// whether a file is a program (its first longword is read, change
+// ui-polish), and in Large Icons its icon (change large-icons-view).
+// Returns 1 if it did something (call while idle), 0 when every visible
+// entry is done (or another view is shown). fm_pane_icons_pending() says
+// whether a step would do anything, without doing it.
 int fm_pane_icon_step(void);
 int fm_pane_icons_pending(void);
 // Select the entry called name (only it) once the listing now streaming
@@ -94,6 +96,15 @@ int fm_pane_prev_selected(ULONG *index, struct fm_entry *e);
 // Hit testing for the context menu: item index at a window position or
 // -1, whether it is selected, and whether a position is in the pane.
 LONG fm_pane_item_at(WORD x, WORD y);
+// The keyboard cursor's cell in window coordinates: 0 when the pane is
+// empty or the cursor is scrolled out of view (Shift+F10, ui-polish).
+int fm_pane_cursor_box(WORD *x, WORD *y, WORD *w, WORD *h);
+// The entry at (x, y) when its label is shown shortened: its index, the
+// full name (static, until the next call) and its cell in window
+// coordinates. -1 when there is none, or the whole name shows (the
+// tooltip, change ui-polish).
+LONG fm_pane_cut_label_at(WORD x, WORD y, const char **name, WORD *cx,
+			  WORD *cy, WORD *cw, WORD *ch);
 // What a listed item is, from the listing (no disk access): 1 drawer (or
 // volume), 2 a file some provider browses (an archive), 0 another file,
 // -1 not in the cached part of the listing.

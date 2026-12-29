@@ -67,6 +67,7 @@ enum fm_cmd {
 #define FM_IS_SEP     0x40 // separator line between groups (cmd NONE)
 #define FM_NEED_ANY   0x80 // something to act on: a selection or a location
 #define FM_IS_SUB     0x100 // item of the submenu of the item before it
+#define FM_NEED_CLIP  0x200 // the clipboard holds entries to paste
 
 enum fm_menu_id { FM_MENU_FILE, FM_MENU_EDIT, FM_MENU_VIEW, FM_MENU_HELP,
 		  FM_MENU_COUNT };
@@ -89,4 +90,5 @@ struct fm_ui_state {
 	UBYTE sort_rev; // descending
 	UBYTE dirs_first; // drawers grouped before files
 	UBYTE floppy;   // the tree's selection is a floppy drive or its disk
+	UBYTE clip;     // the clipboard holds entries (change ui-polish)
 };

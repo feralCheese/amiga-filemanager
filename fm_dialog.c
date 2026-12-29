@@ -29,6 +29,8 @@ extern struct IntuitionBase *IntuitionBase;
 #define RAW_ESC 0x45
 #define RAW_UP 0x4C
 #define RAW_DOWN 0x4D
+#define RAW_LEFT 0x4F
+#define RAW_RIGHT 0x4E
 #define POPUP_MAX 32   // rows in a popup menu
 #define POPUP_SEP_H 5  // height of a separator row
 
@@ -342,8 +344,75 @@ int fm_confirm(struct Window *parent, const char *line1, const char *line2,
 
 // ---- popup menu -----------------------------------------------------------------
 
+struct Window *fm_tip_open(WORD x, WORD y, const char *text) {
+	struct NewWindow nw;
+	struct Screen wb;
+	struct Window *w;
+	int len = (int)strlen(text), max;
+
+	font_metrics();
+	memset(&wb, 0, sizeof(wb));
+	if (!GetScreenData((APTR)&wb, sizeof(wb), WBENCHSCREEN, 0)) {
+		wb.Width = 640;
+		wb.Height = 200;
+	}
+	max = (wb.Width - 8) / fw;
+	if (max > 99) // fm_text's limit
+		max = 99;
+	if (len > max)
+		len = max;
+	if (len <= 0)
+		return 0;
+	memset(&nw, 0, sizeof(nw));
+	nw.Width = (WORD)(len * fw + 6);
+	nw.Height = (WORD)(rh + 2);
+	nw.LeftEdge = (WORD)(x - nw.Width / 2);
+	nw.TopEdge = y;
+	if (nw.LeftEdge + nw.Width > wb.Width)
+		nw.LeftEdge = (WORD)(wb.Width - nw.Width);
+	if (nw.LeftEdge < 0)
+		nw.LeftEdge = 0;
+	if (nw.TopEdge + nw.Height > wb.Height)
+		nw.TopEdge = (WORD)(wb.Height - nw.Height);
+	nw.DetailPen = (UBYTE)-1;
+	nw.BlockPen = (UBYTE)-1;
+	// No ACTIVATE and no IDCMP: the window under the pointer keeps the
+	// keyboard and its input (1.3 has no WA_Activate: the flag is all).
+	nw.Flags = WFLG_BORDERLESS | WFLG_SMART_REFRESH | WFLG_NOCAREREFRESH
+		   | WFLG_RMBTRAP;
+	nw.Type = WBENCHSCREEN;
+	w = OpenWindow(&nw);
+	if (!w)
+		return 0;
+	SetAPen(w->RPort, PEN_TEXT);
+	Move(w->RPort, 0, 0);
+	Draw(w->RPort, (WORD)(nw.Width - 1), 0);
+	Draw(w->RPort, (WORD)(nw.Width - 1), (WORD)(nw.Height - 1));
+	Draw(w->RPort, 0, (WORD)(nw.Height - 1));
+	Draw(w->RPort, 0, 0);
+	SetAPen(w->RPort, PEN_BG);
+	RectFill(w->RPort, 1, 1, (WORD)(nw.Width - 2), (WORD)(nw.Height - 2));
+	text_at(w->RPort, 3, 1, text, len, PEN_TEXT, PEN_BG);
+	fm_sys_sample(); // task 7.3: chip with the tooltip open
+	return w;
+}
+
+void fm_tip_close(struct Window *tip) {
+	if (tip)
+		CloseWindow(tip);
+}
+
 int fm_popup(struct Window *parent, WORD x, WORD y,
 	     const char *const items[], const UBYTE enabled[], int n) {
+	return fm_popup_ex(parent, x, y, items, enabled, n, -1, 0, 0);
+}
+
+// One copy: -Ofast (the accelerated builds) otherwise clones it for each
+// set of constant arguments, about 4K each.
+__attribute__((noinline, noclone)) int
+fm_popup_ex(struct Window *parent, WORD x, WORD y, const char *const items[],
+	    const UBYTE enabled[], int n, int start, int lr,
+	    struct fm_popup_at *at) {
 	struct NewWindow nw;
 	struct Screen wb;
 	struct Window *w;
@@ -417,6 +486,15 @@ int fm_popup(struct Window *parent, WORD x, WORD y,
 
 	for (i = 0; i < n; i++)
 		DRAW_ITEM(i, 0);
+	if (start >= 0) // opened by a key: the cursor on the first item
+		for (i = 0; i < n; i++) {
+			int k = (start + i) % n;
+			if (enabled[k]) {
+				cur = k;
+				DRAW_ITEM(cur, 1);
+				break;
+			}
+		}
 
 	while (result == -2) {
 		struct IntuiMessage *m;
@@ -489,8 +567,14 @@ int fm_popup(struct Window *parent, WORD x, WORD y,
 				}
 				break;
 			case IDCMP_RAWKEY:
-				if (code == RAW_ESC)
-					result = -1;
+				if ((lr & FM_POPUP_KEY_LEFT) && code == RAW_LEFT)
+					result = FM_POPUP_LEFT;
+				else if ((lr & FM_POPUP_KEY_RIGHT)
+					 && code == RAW_RIGHT)
+					result = FM_POPUP_RIGHT;
+				else if (code == RAW_ESC)
+					result = lr & FM_POPUP_KEY_ESC ? FM_POPUP_ESC
+								       : -1;
 				else if (code == RAW_RETURN && cur >= 0)
 					result = cur;
 				else if (code == RAW_UP || code == RAW_DOWN) {
@@ -518,6 +602,13 @@ int fm_popup(struct Window *parent, WORD x, WORD y,
 		}
 	}
 #undef DRAW_ITEM
+	if (at) {
+		at->x = w->LeftEdge;
+		at->y = w->TopEdge;
+		at->w = w->Width;
+		at->cur = cur;
+		at->cur_y = (WORD)(w->TopEdge + (cur >= 0 ? ytop[cur] : 0));
+	}
 	drain(w);
 	close_dialog(w, parent);
 	return result;
@@ -909,8 +1000,6 @@ void fm_card_close(void) {
 #define ID_PARENT 20
 #define ID_PROP 21
 #define ID_PATH 22
-#define RAW_LEFT 0x4F
-#define RAW_RIGHT 0x4E
 #define RAW_BS 0x41
 #define PK_ARCHIVE 1    // kind: a file some provider browses
 #define PK_VOLUME 2     // kind: a volume at the top level

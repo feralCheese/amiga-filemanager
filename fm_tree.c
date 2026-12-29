@@ -1118,6 +1118,20 @@ int fm_tree_drag_scroll(WORD y) {
 }
 
 // Any node under (x, y), the root included (right-click menu), or NONE.
+int fm_tree_node_box(UWORD n, WORD *x, WORD *y, WORD *h) {
+	int row;
+	if (n == NONE || rh <= 0)
+		return 0;
+	flatten();
+	row = row_of(n);
+	if (row < top_row || row >= top_row + rows_fit())
+		return 0;
+	*x = px;
+	*y = (WORD)(py + (row - top_row) * rh);
+	*h = rh;
+	return 1;
+}
+
 UWORD fm_tree_node_at(WORD x, WORD y) {
 	int row;
 

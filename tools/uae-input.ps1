@@ -57,6 +57,7 @@ $script:Sc = @{
   # WinUAE's own shortcut keys (End + function key), see Eject-Floppy.
   'END'=@(0x4F,$true); 'F1'=@(0x3B,$false); 'F2'=@(0x3C,$false)
   'F3'=@(0x3D,$false); 'F4'=@(0x3E,$false)
+  'F10'=@(0x44,$false) # File Manager's keyboard menus
 }
 $row = @{ '1234567890-='=0x02; 'qwertyuiop[]'=0x10; "asdfghjkl;'"=0x1E; 'zxcvbnm,./'=0x2C }
 foreach ($k in $row.Keys) { for ($n = 0; $n -lt $k.Length; $n++) { $script:Sc[[string]$k[$n]] = @(($row[$k] + $n), $false) } }

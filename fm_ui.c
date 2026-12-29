@@ -58,6 +58,7 @@ struct GfxBase *GfxBase; // RectFill (graphics.library, any version)
 #define RAWKEY_UPK  0x4C
 #define RAWKEY_DOWNK 0x4D
 #define RAWKEY_UP   0x80 // key-up flag
+#define RAW_F10     0x59
 
 // Text metrics of the default font, which KS1.3 also uses for the
 // Workbench screen and its menus: topaz 8 (80 columns) or topaz 9 (60
@@ -99,7 +100,8 @@ static struct fm_cmd_def cmds[] = {
 	{ FM_CMD_QUIT,         FM_MENU_FILE, 'Q', 0,           "Quit" },
 	{ FM_CMD_CUT,          FM_MENU_EDIT, 'X', FM_NEED_SEL, "Cut" },
 	{ FM_CMD_CLIPCOPY,     FM_MENU_EDIT, 'C', FM_NEED_SEL, "Copy" },
-	{ FM_CMD_PASTE,        FM_MENU_EDIT, 'V', FM_NEED_DIR, "Paste" },
+	{ FM_CMD_PASTE,        FM_MENU_EDIT, 'V', FM_NEED_DIR | FM_NEED_CLIP,
+	  "Paste" },
 	SEP(FM_MENU_EDIT),
 	{ FM_CMD_COPY,         FM_MENU_EDIT, 'T', FM_NEED_SEL, "Copy To..." },
 	{ FM_CMD_MOVE,         FM_MENU_EDIT, 'M', FM_NEED_SEL, "Move To..." },
@@ -214,6 +216,8 @@ int fm_cmd_enabled(int cmd, const struct fm_ui_state *st) {
 		if ((cmds[i].needs & FM_NEED_ONE) && st->selected != 1)
 			return 0;
 		if ((cmds[i].needs & FM_NEED_DIR) && !st->has_dir)
+			return 0;
+		if ((cmds[i].needs & FM_NEED_CLIP) && !st->clip)
 			return 0;
 		if ((cmds[i].needs & FM_NEED_ANY) && !st->selected && !st->has_dir)
 			return 0;
@@ -2672,6 +2676,23 @@ static void cmd_copy_to(int move) {
 	draw_status();
 }
 
+// ---- clipboard state (change ui-polish) -------------------------------------------
+// Paste is offered only when the clipboard holds entries. Looked at when
+// the window is activated (a Copy or Cut in another File Manager window,
+// or another program's clip, happens while this one is inactive) and after
+// this window's own Cut, Copy and Paste. Not on MENUVERIFY: Intuition holds
+// all input until that is answered, and clipboard.device may go to CLIPS:
+// on disk (KS1.3), where a requester would freeze the machine.
+static void clip_peek(void) {
+	static struct fm_clip_head h;
+	int has = fm_clip_read_begin(&h) == 0 && h.count;
+	fm_clip_read_end();
+	if (has != state.clip) {
+		state.clip = (UBYTE)has;
+		sync_menus();
+	}
+}
+
 // ---- context menu ---------------------------------------------------------------
 
 // Grouped like a Windows context menu; FM_CMD_NONE is a separator line.
@@ -2697,6 +2718,20 @@ static ULONG idcmp_base;
 static void modal(int on) {
 	if (win)
 		ModifyIDCMP(win, on ? idcmp_base & ~IDCMP_MENUVERIFY : idcmp_base);
+}
+
+// A context menu opened by Shift+F10 starts with its cursor on the first
+// command, so it works without the mouse (change ui-polish).
+static int kbd_popup;
+
+static int ui_popup(WORD x, WORD y, const char *const labels[],
+		    const UBYTE enabled[], int n) {
+	int pick;
+	modal(1);
+	pick = fm_popup_ex(win, x, y, labels, enabled, n, kbd_popup ? 0 : -1, 0,
+			   0);
+	modal(0);
+	return pick;
 }
 
 // Right button over the pane: act on the item under the pointer (selecting
@@ -2734,10 +2769,8 @@ static int context_menu(WORD mx, WORD my) {
 		labels[i] = shown[i] == FM_CMD_NONE ? 0 : cmd_label(shown[i]);
 		enabled[i] = (UBYTE)(shown[i] != FM_CMD_NONE); // 0 = a line
 	}
-	modal(1);
-	pick = fm_popup(win, (WORD)(win->LeftEdge + mx),
-			(WORD)(win->TopEdge + my), labels, enabled, n);
-	modal(0);
+	pick = ui_popup((WORD)(win->LeftEdge + mx), (WORD)(win->TopEdge + my),
+			labels, enabled, n);
 	return pick >= 0 && shown[pick] != FM_CMD_NONE ? dispatch(shown[pick]) : 0;
 }
 
@@ -3421,14 +3454,15 @@ static void props_computer(void) {
 static const char fm_ver[] = "$VER: FileManager " FM_VERSION " (" FM_DATE ")";
 #define FM_VER_TEXT (fm_ver + 18) // "1.0 (22.12.2026)"
 
-// Help > About: name, version and build.
+// Help > About: name, version, build, and what this build needs.
 static void cmd_about(void) {
-	if (!fm_card_open(win, "About " FM_NAME, 5))
+	if (!fm_card_open(win, "About " FM_NAME, 6))
 		return;
 	fm_card_line(0, "", FM_NAME);
 	fm_card_line(1, "Version:", FM_VER_TEXT);
 	fm_card_line(2, "Build:", FM_BUILD);
-	fm_card_line(4, "Runs on:", "Kickstart 1.3 or later, 512K");
+	fm_card_line(4, "Runs on:", FM_NEEDS_CPU);
+	fm_card_line(5, "", FM_NEEDS_SYS);
 	busy(0); // the card waits for the user
 	fm_card_wait();
 	fm_card_close();
@@ -3446,10 +3480,11 @@ static void cmd_keys(void) {
 		{ "Esc", "Cancel; stop a search" },
 		{ "Help", "This list" },
 		{ "Backspace", "Up a level" },
-		{ "R-Amiga+B / W", "Back / Forward" },
-		{ "R-Amiga+L", "Type a location (toolbar)" },
+		{ "R-Amiga+B/W/L", "Back, Forward, type a location" },
 		{ "R-Amiga+key", "Menu shortcuts (see menus)" },
-		{ "Right button", "Context menu" },
+		{ "F10", "Menus without the mouse" },
+		{ "Shift+F10", "Context menu (or right button)" },
+		{ "L-Amiga+R-Alt", "Right mouse button (system)" },
 	};
 	int i, n = (int)(sizeof(keys) / sizeof(keys[0]));
 	if (!fm_card_open(win, "Keys", n))
@@ -3825,8 +3860,10 @@ static int tree_menu_on(UWORD node, WORD mx, WORD my) {
 			ADD(FM_CMD_CUT);
 			ADD(FM_CMD_CLIPCOPY);
 		}
-		ADD(FM_CMD_PASTE);
-		ADD(FM_CMD_NONE);
+		if (state.clip) // as the Edit menu: only with entries to paste
+			ADD(FM_CMD_PASTE);
+		if (tc[n - 1] != FM_CMD_NONE)
+			ADD(FM_CMD_NONE);
 		if (kind >= 2) {
 			ADD(FM_CMD_COPY);
 			ADD(FM_CMD_MOVE);
@@ -3853,10 +3890,8 @@ static int tree_menu_on(UWORD node, WORD mx, WORD my) {
 		labels[i] = tc[i] == FM_CMD_NONE ? 0 : cmd_label(tc[i]);
 		enabled[i] = (UBYTE)(tc[i] != FM_CMD_NONE);
 	}
-	modal(1);
-	pick = fm_popup(win, (WORD)(win->LeftEdge + mx), (WORD)(win->TopEdge + my),
+	pick = ui_popup((WORD)(win->LeftEdge + mx), (WORD)(win->TopEdge + my),
 			labels, enabled, n);
-	modal(0);
 	if (pick < 0 || tc[pick] == FM_CMD_NONE) {
 		draw_status();
 		return 0;
@@ -4094,12 +4129,15 @@ static int dispatch_cmd(int cmd) {
 		break;
 	case FM_CMD_CUT:
 		cmd_clip_put(FM_CLIP_CUT);
+		clip_peek();
 		break;
 	case FM_CMD_CLIPCOPY:
 		cmd_clip_put(FM_CLIP_COPY);
+		clip_peek();
 		break;
 	case FM_CMD_PASTE:
 		cmd_paste();
+		clip_peek(); // a pasted cut empties it
 		break;
 	case FM_CMD_COPY:
 	case FM_CMD_MOVE:
@@ -4213,6 +4251,153 @@ static int handle_menupick(UWORD code) {
 	return 0;
 }
 
+// ---- tooltips (change ui-polish) -------------------------------------------------
+// When the pointer rests on a pane entry whose label is shortened, its full
+// name shows in a small box under it. Intuition's ticks (about ten a
+// second, while the window is active) carry the pointer position: five on
+// the same entry open the box. Any other input closes it, and it does not
+// come back until the pointer goes to another entry.
+static struct Window *tip_win;
+static LONG tip_item = -1; // the entry the pointer rests on
+static int tip_rest;       // ticks there; -1: not again on this entry
+static char tip_name[128]; // what the box shows
+
+static void tip_hide(int hold) {
+	if (tip_win) {
+		fm_tip_close(tip_win);
+		tip_win = 0;
+	}
+	if (hold)
+		tip_rest = -1;
+}
+
+static void tip_tick(WORD mx, WORD my) {
+	const char *nm;
+	WORD cx, cy, cw, ch;
+	LONG i = -1;
+	int k;
+
+	if (!dragging && !splitting && fm_pane_in_area(mx, my))
+		i = fm_pane_item_at(mx, my);
+	if (i != tip_item) {
+		tip_hide(0);
+		tip_item = i;
+		tip_rest = 0;
+		return;
+	}
+	if (i < 0)
+		return;
+	if (tip_win) { // a relist may have put another entry there
+		if (fm_pane_cut_label_at(mx, my, &nm, &cx, &cy, &cw, &ch) != i
+		    || fm_name_cmp(nm, tip_name) != 0)
+			tip_hide(1);
+		return;
+	}
+	if (tip_rest < 0 || ++tip_rest < 5)
+		return;
+	tip_rest = -1; // once per rest
+	if (fm_pane_cut_label_at(mx, my, &nm, &cx, &cy, &cw, &ch) != i)
+		return; // the whole name shows
+	for (k = 0; nm[k] && k < (int)sizeof(tip_name) - 1; k++)
+		tip_name[k] = nm[k];
+	tip_name[k] = 0;
+	tip_win = fm_tip_open((WORD)(win->LeftEdge + cx + cw / 2),
+			      (WORD)(win->TopEdge + cy + ch + 1), tip_name);
+}
+
+// ---- menus from the keyboard (change ui-polish) -----------------------------------
+// Intuition has no key that opens the menu bar. F10 pops up the menu
+// titles under the window's title bar; Return or Right opens one beside
+// it with the same commands, enabled and ticked as in the menu bar; Left or
+// Esc goes back to the titles, Esc there closes. Shift+F10 opens the
+// context menu of the pane's cursor entry, or of the tree's cursor node.
+#define KM_MAX 32
+static int key_menu(void) {
+	static const char *labels[KM_MAX];
+	static char text[KM_MAX][32];
+	static UBYTE cmd_of[KM_MAX];
+	UBYTE en[KM_MAX], ten[FM_MENU_COUNT];
+	struct fm_popup_at at;
+	int m = 0, r, i, n, ticks;
+	WORD x = (WORD)(win->LeftEdge + win->BorderLeft - 6),
+	     y = (WORD)(win->TopEdge + win->BorderTop - 4);
+
+	for (i = 0; i < FM_MENU_COUNT; i++)
+		ten[i] = 1;
+	for (;;) {
+		modal(1);
+		r = fm_popup_ex(win, x, y, menu_names, ten, FM_MENU_COUNT, m,
+				FM_POPUP_KEY_RIGHT, &at);
+		modal(0);
+		if (r == FM_POPUP_RIGHT)
+			r = at.cur;
+		if (r < 0)
+			return 0; // Esc, or a click elsewhere
+		m = r;
+		// The menu's commands; ticks line up when the menu has any.
+		for (i = 0, ticks = 0; i < NCMDS; i++)
+			if (cmds[i].menu == m && (cmds[i].needs & FM_IS_CHECK))
+				ticks = 1;
+		for (i = 0, n = 0; i < NCMDS && n < KM_MAX; i++) {
+			int k = 0;
+			const char *s = cmds[i].label;
+			if (cmds[i].menu != m || HIDDEN(i)
+			    || (cmds[i].needs & FM_IS_SUB))
+				continue;
+			if (cmds[i].needs & FM_IS_SEP) {
+				if (n && labels[n - 1]) {
+					labels[n] = 0;
+					en[n] = 0;
+					cmd_of[n++] = FM_CMD_NONE;
+				}
+				continue;
+			}
+			if (ticks) {
+				text[n][k++] = item_checked(i) ? '*' : ' ';
+				text[n][k++] = ' ';
+			}
+			while (*s && k < 31)
+				text[n][k++] = *s++;
+			text[n][k] = 0;
+			labels[n] = text[n];
+			en[n] = (UBYTE)fm_cmd_enabled(cmds[i].cmd, &state);
+			cmd_of[n++] = cmds[i].cmd;
+		}
+		if (n && !labels[n - 1])
+			n--;
+		modal(1);
+		r = fm_popup_ex(win, (WORD)(at.x + at.w - 6),
+				(WORD)(at.cur_y - 2 - 4), labels, en, n, 0,
+				FM_POPUP_KEY_LEFT | FM_POPUP_KEY_ESC, 0);
+		modal(0);
+		if (r >= 0)
+			return cmd_of[r] != FM_CMD_NONE ? dispatch(cmd_of[r]) : 0;
+		if (r != FM_POPUP_LEFT && r != FM_POPUP_ESC)
+			return 0; // a click elsewhere
+	}
+}
+
+static int key_context_menu(void) {
+	WORD x, y, w, h;
+	int quit = 0;
+	kbd_popup = 1;
+	if (pane_focus) {
+		if (fm_pane_cursor_box(&x, &y, &w, &h))
+			quit = context_menu((WORD)(x + w / 2), (WORD)(y + h / 2));
+		else // empty: the drawer's own menu
+			quit = context_menu((WORD)(pane_x + 8), (WORD)(tree_y + 8));
+	} else {
+		UWORD node = fm_tree_selected_node();
+		if (node != FM_TREE_NO_NODE && fm_tree_node_box(node, &x, &y, &h)) {
+			fm_tree_mark(node);
+			quit = tree_menu_on(node, (WORD)(x + 16), (WORD)(y + h / 2));
+			fm_tree_mark(FM_TREE_NO_NODE);
+		}
+	}
+	kbd_popup = 0;
+	return quit;
+}
+
 static int handle_rawkey(UWORD code, UWORD qual) {
 	if (dragging) { // Shift/Ctrl pressed or released: copy or move?
 		UWORD k = (UWORD)(code & ~RAWKEY_UP), bit;
@@ -4232,6 +4417,10 @@ static int handle_rawkey(UWORD code, UWORD qual) {
 		return 0;
 	if (!dragging && code == 0x41) // Backspace: up a level
 		return fm_cmd_enabled(FM_CMD_UP, &state) ? dispatch(FM_CMD_UP) : 0;
+	if (!dragging && code == RAW_F10) // menus without the mouse
+		return qual & (IEQUALIFIER_LSHIFT | IEQUALIFIER_RSHIFT)
+			       ? key_context_menu()
+			       : key_menu();
 	if (!dragging && code == 0x28 && (qual & IEQUALIFIER_RCOMMAND)) {
 		if (tb_added) { // Right-Amiga+L: type a location
 			tb_si.BufferPos = tb_si.NumChars; // to append or edit
@@ -4343,7 +4532,8 @@ int fm_ui_run(void) {
 			| IDCMP_MOUSEBUTTONS | IDCMP_GADGETDOWN
 			| IDCMP_GADGETUP | IDCMP_MOUSEMOVE
 			| IDCMP_MENUVERIFY | IDCMP_DISKINSERTED
-			| IDCMP_DISKREMOVED | IDCMP_ACTIVEWINDOW;
+			| IDCMP_DISKREMOVED | IDCMP_ACTIVEWINDOW
+			| IDCMP_INACTIVEWINDOW | IDCMP_INTUITICKS;
 	nw.Flags = WFLG_DRAGBAR | WFLG_DEPTHGADGET | WFLG_CLOSEGADGET
 		   | WFLG_SIZEGADGET | WFLG_ACTIVATE | WFLG_SMART_REFRESH;
 	// SMART_REFRESH: Intuition keeps what a dialog, card or another
@@ -4452,6 +4642,14 @@ int fm_ui_run(void) {
 					msg->Code = MENUCANCEL;
 			}
 			ReplyMsg((struct Message *)msg);
+			// Any input ends a tooltip - but not a key let go, or
+			// Shift, Ctrl, Alt or Amiga alone (the keyboard mouse,
+			// Amiga + cursor keys, leaves those).
+			if (cls != IDCMP_INTUITICKS
+			    && !(cls == IDCMP_RAWKEY
+				 && ((code & RAWKEY_UP)
+				     || (code >= 0x60 && code <= 0x67))))
+				tip_hide(1);
 			if (ctx) {
 				quit = ctx == 1 ? context_menu(mx, my) : tree_menu(mx, my);
 				continue;
@@ -4463,8 +4661,10 @@ int fm_ui_run(void) {
 			}
 			if (cls == IDCMP_ACTIVEWINDOW) {
 				// Back from elsewhere: something may have been
-				// mounted meanwhile (cheap: no disk is read).
+				// mounted meanwhile (cheap: no disk is read), or
+				// put on the clipboard (another window's Copy).
 				volume_check();
+				clip_peek();
 				continue;
 			}
 			switch (cls) {
@@ -4656,9 +4856,12 @@ int fm_ui_run(void) {
 				else if (!fm_tree_gadget(cls, addr))
 					fm_pane_gadget(cls, addr);
 				break;
-			case IDCMP_INTUITICKS: // only while a band is drawn
-				if (banding && fm_pane_band_tick())
-					draw_status();
+			case IDCMP_INTUITICKS:
+				if (banding) { // the band scrolls the pane
+					if (fm_pane_band_tick())
+						draw_status();
+				} else
+					tip_tick(mx, my);
 				break;
 			case IDCMP_REFRESHWINDOW:
 				BeginRefresh(win);
@@ -4719,6 +4922,7 @@ int fm_ui_run(void) {
 		while ((msg = (struct IntuiMessage *)GetMsg(win->UserPort)))
 			ReplyMsg((struct Message *)msg);
 	}
+	tip_hide(1);
 	fm_pane_detach();
 	fm_tree_detach();
 	fm_clip_shutdown();

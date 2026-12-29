@@ -5,10 +5,11 @@
 #                                      (KS1.3) + filemanager-k3x.adf (KS3.x)
 #   .\tools\make-adf.ps1 -Cpu 68030    out\030\, filemanager-030.adf (KS1.3)
 #   .\tools\make-adf.ps1 -Cpu 68060    out\060\, filemanager-060.adf (KS3.x)
-#   .\tools\make-adf.ps1 -Cpu all      all of the above, plus two UAT
+#   .\tools\make-adf.ps1 -Cpu all      all of the above, plus three UAT
 #                                      floppies for real hardware:
-#                                      filemanager-uat.adf (68000) and
-#                                      filemanager-uat-accel.adf (030+060)
+#                                      filemanager-uat.adf (68000),
+#                                      filemanager-uat-030.adf and
+#                                      filemanager-uat-060.adf
 #   ... -Report    test build: prints the volume list at startup and the
 #                  pool/memory reports at exit (DEFS=-DFM_REPORT; t71/t73
 #                  need it). Without it the program is silent on the CLI.
@@ -96,10 +97,12 @@ try {
     #   filemanager-uat.adf        boots the 68000 build (runs anywhere; a
     #                              1.3 boot disk has no If/FailAt to choose
     #                              by CPU)
-    #   filemanager-uat-accel.adf  boots the 68020/030 build; the 040/060
-    #                              build runs from the CLI as FileManager040
-    # Each has a README.txt (tools\uat-readme.txt, tools\uat-accel-readme.txt)
-    # saying which is which, and the small test archives.
+    #   filemanager-uat-030.adf    boots the 68020/030 build
+    #   filemanager-uat-060.adf    boots the 68040/060 build (FileManager040)
+    # (Until ui-polish one disk held both accelerated builds; at about 415K
+    # each they no longer fit together.) Each has a README.txt
+    # (tools\uat-readme.txt, uat-030-readme.txt, uat-060-readme.txt) saying
+    # which is which, and the small test archives.
     if ($Cpu -eq 'all') {
         function Make-Uat([string]$name, [string]$boot, [string]$readme, [hashtable]$extra, [string]$what) {
             $stage = "$root\obj\adf-" + [IO.Path]::GetFileNameWithoutExtension($name)
@@ -120,8 +123,8 @@ try {
             Write-Host "OK: $name updated ($what)"
         }
         Make-Uat 'filemanager-uat.adf' "$root\out\FileManager" 'uat-readme.txt' @{} '68000 boot'
-        Make-Uat 'filemanager-uat-accel.adf' "$root\out\030\FileManager" 'uat-accel-readme.txt' `
-            @{ 'FileManager040' = "$root\out\060\FileManager040" } '030 boot + 060'
+        Make-Uat 'filemanager-uat-030.adf' "$root\out\030\FileManager" 'uat-030-readme.txt' @{} '68020/030 boot'
+        Make-Uat 'filemanager-uat-060.adf' "$root\out\060\FileManager040" 'uat-060-readme.txt' @{} '68040/060 boot'
     }
 } finally {
     Pop-Location

@@ -74,6 +74,10 @@ struct pentry {
 // Bit 6, Large Icons: a "<name>.info" for this entry was in the listing.
 #define PF_HASICON 0x40
 #define PF_KEEP (PF_ARCHIVE | PF_DRIVE | PF_HASICON)
+// Bits 3-4 of a file's flags (only volumes, which are drawers, use bits
+// 3-5 for their drive kind): the program check (change ui-polish).
+#define PF_PROBED  0x08 // its first longword has been read
+#define PF_PROGRAM 0x10 // it starts with the hunk header: a program
 // The same bit at the computer root (no .info entries there): a drive
 // without a usable disk, "DF1: (No disk)" - no icon file to load, no drop.
 #define PF_NODISK PF_HASICON
@@ -636,6 +640,31 @@ static int ends_info(const char *n) {
 	       && (t[3] | 32) == 'f' && (t[4] | 32) == 'o';
 }
 
+// A program (change ui-polish): a small window - a frame with a filled
+// title bar and its close gadget. Every system: it needs only the text
+// and background pens, so it shows on a two-colour 1.3 screen too.
+static void draw_program_icon(WORD x, WORD y) {
+	WORD r = (WORD)(x + 19), b = (WORD)(y + ICON_H - 1);
+	UBYTE line = colour_icons() ? PEN_DARK : PEN_TEXT;
+
+	if (colour_icons()) {
+		SetAPen(rp, PEN_LIGHT);
+		RectFill(rp, (WORD)(x + 1), (WORD)(y + 4), (WORD)(r - 1),
+			 (WORD)(b - 1));
+	}
+	SetAPen(rp, colour_icons() ? PEN_ACCENT : line);
+	RectFill(rp, x, y, r, (WORD)(y + 3)); // the title bar
+	SetAPen(rp, line);
+	box(x, y, r, b);
+	SetAPen(rp, PEN_BG); // its close gadget
+	RectFill(rp, (WORD)(x + 2), (WORD)(y + 1), (WORD)(x + 4), (WORD)(y + 2));
+	SetAPen(rp, line); // a prompt and the cursor inside
+	Move(rp, (WORD)(x + 3), (WORD)(y + 6));
+	Draw(rp, (WORD)(x + 5), (WORD)(y + 8));
+	Draw(rp, (WORD)(x + 3), (WORD)(y + 10));
+	RectFill(rp, (WORD)(x + 7), (WORD)(y + 9), (WORD)(x + 9), (WORD)(y + 10));
+}
+
 static void draw_file_icon(WORD x, WORD y) {
 	WORD r = (WORD)(x + 19), b = (WORD)(y + ICON_H - 1);
 	UBYTE line = colour_icons() ? PEN_DARK : PEN_TEXT;
@@ -812,6 +841,8 @@ static void draw_item(ULONG index) {
 					 ((p->flags & PF_DRIVE) >> PF_DRIVE_SHIFT) - 1);
 		else if (p->is_dir)
 			draw_drawer_icon(ix, iy);
+		else if (p->flags & PF_PROGRAM)
+			draw_program_icon((WORD)(ix + 4), iy);
 		else if (!fm_sys_info()->enhanced)
 			draw_file_icon((WORD)(ix + 4), iy);
 		else if (p->flags & PF_ARCHIVE)
@@ -1315,25 +1346,90 @@ static int has_info(const struct pentry *p) {
 	return (p->flags & PF_HASICON) ? 1 : 0;
 }
 
+// Libraries, devices and other modules are load files too, but nothing to
+// run: they keep the file icon, and are not read.
+static int is_module(const char *n) {
+	static const char *const ext[] = { ".library", ".device", ".resource",
+					   ".class", ".gadget", ".image",
+					   ".datatype" };
+	int l = (int)strlen(n), i, k, e;
+	for (i = 0; i < (int)(sizeof(ext) / sizeof(ext[0])); i++) {
+		e = (int)strlen(ext[i]);
+		if (l <= e)
+			continue;
+		for (k = 0; k < e && fm_lower((UBYTE)n[l - e + k]) == ext[i][k]; k++)
+			;
+		if (k == e)
+			return 1;
+	}
+	return 0;
+}
+
+// Read the first longword of file p in the shown drawer: an AmigaDOS
+// program starts with the hunk header 0x000003F3. Quiet: no requesters.
+static void probe(struct pentry *p) {
+	static char full[FM_MAX_PATH];
+	struct fm_file *f;
+	ULONG head = 0;
+	APTR old;
+
+	p->flags |= PF_PROBED;
+	if (is_module(p->name) || fm_path_join(full, path, p->name))
+		return;
+	old = fm_sys_quiet();
+	f = prov->open(full, FM_OPEN_READ);
+	if (f) {
+		if (prov->read(f, &head, 4) == 4 && head == 0x3F3)
+			p->flags |= PF_PROGRAM;
+		prov->close(f);
+	}
+	fm_sys_loud(old);
+}
+
+// Work done while idle, one visible entry per step, after the listing is
+// in: which files are programs (Icons and Large Icons, change ui-polish),
+// then Large Icons' real icons. A new listing starts afresh, so leaving
+// the drawer stops it; one file is read at most before input is seen.
+static void repaint(ULONG i) {
+	if (drawn_valid && i >= drawn_first && i - drawn_first < MAX_VISIBLE)
+		drawn[i - drawn_first] = 0xFF;
+	draw_item(i);
+}
+
 static int icon_scan(int load) {
 	ULONG i, first, last;
-	if (view != FM_VIEW_LARGE || loading || results_mode || !rp || !win)
+	int large = view == FM_VIEW_LARGE, probing;
+	if ((!large && view != FM_VIEW_ICONS) || loading || results_mode || !rp
+	    || !win)
 		return 0;
+	// Only real drawers: not the computer root, not inside an archive.
+	probing = path[0] && prov && (prov->attributes & FM_ATTR_NATIVE);
 	first = first_row * per_row();
 	last = first + rows_visible() * per_row();
 	if (last > count)
 		last = count;
 	for (i = first; i < last; i++) {
-		const struct pentry *p = entry_at(i);
-		if (!p || fm_icons_state(p->name) != FM_ICON_UNKNOWN
+		struct pentry *p = (struct pentry *)entry_at(i);
+		if (!p)
+			continue;
+		if (probing && !p->is_dir && p->size >= 4
+		    && !(p->flags & (PF_PROBED | PF_ARCHIVE))
+		    && !(large && has_info(p) == 1)) { // (its own icon shows)
+			if (!load)
+				return 1;
+			probe(p);
+			if (!large && (p->flags & PF_PROGRAM))
+				repaint(i);
+			return 1;
+		}
+		if (!large || fm_icons_state(p->name) != FM_ICON_UNKNOWN
 		    || (!path[0] && (p->flags & PF_NODISK)))
 			continue; // (a drive without a disk keeps its drawn icon)
 		if (!load)
 			return 1;
-		fm_icons_load(win->WScreen, path, p->name, has_info(p), p->is_dir);
-		if (drawn_valid && i >= drawn_first && i - drawn_first < MAX_VISIBLE)
-			drawn[i - drawn_first] = 0xFF;
-		draw_item(i);
+		fm_icons_load(win->WScreen, path, p->name, has_info(p), p->is_dir,
+			      (p->flags & PF_PROGRAM) != 0);
+		repaint(i);
 		return 1;
 	}
 	return 0;
@@ -1573,6 +1669,59 @@ int fm_pane_prev_selected(ULONG *index, struct fm_entry *e) {
 
 LONG fm_pane_item_at(WORD x, WORD y) {
 	return hit(x, y);
+}
+
+LONG fm_pane_cut_label_at(WORD x, WORD y, const char **name, WORD *cx,
+			  WORD *cy, WORD *cw, WORD *ch) {
+	static char nb[128];
+	LONG i = hit(x, y);
+	ULONG pr = per_row(), row;
+	const struct pentry *p;
+	const char *nm;
+	int cols, len, cut;
+
+	if (i < 0 || !pr || (p = entry_at((ULONG)i)) == 0)
+		return -1;
+	*cw = cell_w();
+	*ch = cell_h();
+	cols = fm_divw(*cw, fw);
+	// The same rules as draw_item's.
+	if (view == FM_VIEW_ICONS || view == FM_VIEW_LARGE) {
+		nm = p->name;
+		cut = (int)strlen(nm) > cols - 1;
+	} else if (view == FM_VIEW_LIST) {
+		nm = shown_name(p, nb, cols - 1);
+		cut = (int)strlen(nm) + (p->is_dir ? 1 : 0) > cols - 1;
+	} else {
+		int name_w = detail_cols() - 1 - 27, shown;
+		if (name_w < 8)
+			name_w = 8;
+		nm = shown_name(p, nb, name_w + 1);
+		len = (int)strlen(nm);
+		shown = len < name_w ? len : name_w;
+		cut = len > name_w || hcol > 0 || shown > hcol + cols - 1;
+	}
+	if (!cut)
+		return -1;
+	row = (ULONG)i / pr;
+	*cx = (WORD)(px + ((ULONG)i % pr) * *cw);
+	*cy = (WORD)(py + header_h() + (row - first_row) * *ch);
+	*name = nm;
+	return i;
+}
+
+int fm_pane_cursor_box(WORD *x, WORD *y, WORD *w, WORD *h) {
+	ULONG pr = per_row(), row;
+	if (!count || !pr)
+		return 0;
+	row = cursor / pr;
+	if (row < first_row || row >= first_row + rows_visible())
+		return 0;
+	*w = cell_w();
+	*h = cell_h();
+	*x = (WORD)(px + (cursor % pr) * *w);
+	*y = (WORD)(py + header_h() + (row - first_row) * *h);
+	return 1;
 }
 
 int fm_pane_is_selected(ULONG index) {

@@ -40,6 +40,10 @@ draws its own interface so that it looks and works the same on Kickstart
   typing replaces it.
 - **Options:** File > Options... sets whether the toolbar is shown and the
   default view for drawers whose view has not been remembered.
+- **Keyboard:** F10 opens the menus and Shift+F10 the context menu, so every
+  command works without the mouse. Help > Keys lists the keys.
+- **Icons:** programs get their own icon. A name cut short in the pane shows
+  in full when the pointer rests on it.
 - **Follows the system:** shows disks as they are inserted or removed, and,
   on Kickstart 2.0 and later, refreshes a drawer when another program
   changes it. It never puts up an "insert volume" requester for a disk that
@@ -82,13 +86,13 @@ Then:
 .\tools\make-adf.ps1             # 68000 build: out\FileManager and two boot floppies
 .\tools\make-adf.ps1 -Cpu 68030  # out\030\FileManager
 .\tools\make-adf.ps1 -Cpu 68060  # out\060\FileManager040
-.\tools\make-adf.ps1 -Cpu all    # all three, plus two floppies for real hardware
+.\tools\make-adf.ps1 -Cpu all    # all three, plus three floppies for real hardware
 ```
 
 - The floppies (`filemanager*.adf`) are written to the `winuae` folder
   beside the project. Each one boots straight into File Manager.
-- `filemanager-uat.adf` (68000) and `filemanager-uat-accel.adf` (68020/030,
-  with `FileManager040` alongside) are meant for trying it on real
+- `filemanager-uat.adf` (68000), `filemanager-uat-030.adf` (68020/030) and
+  `filemanager-uat-060.adf` (68040/060) are meant for trying it on real
   hardware.
 - `-Report` makes a test build that prints memory and volume reports on the
   CLI. Normal builds are silent.

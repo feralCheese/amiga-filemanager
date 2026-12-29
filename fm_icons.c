@@ -95,7 +95,7 @@ static struct icon_ent *slot(const char *name) {
 }
 
 void fm_icons_load(struct Screen *scr, const char *dir, const char *name,
-		   int has_info, int is_dir) {
+		   int has_info, int is_dir, int tool) {
 	static char path[FM_MAX_PATH];
 	struct icon_ent *e;
 	struct Process *me = (struct Process *)FindTask(0);
@@ -129,9 +129,9 @@ void fm_icons_load(struct Screen *scr, const char *dir, const char *name,
 	if (v44()) {
 		struct TagItem t[3];
 		t[0].ti_Tag = ICONGETA_FailIfUnavailable;
-		// a known .info, or a volume (fallback below): fail; else the
-		// default icon for the type
-		t[0].ti_Data = has_info == 1 || !dir[0] ? TRUE : FALSE;
+		// a known .info, a volume or a program (fallbacks below):
+		// fail; else the default icon for the type
+		t[0].ti_Data = has_info == 1 || !dir[0] || tool ? TRUE : FALSE;
 		t[1].ti_Tag = ICONGETA_Screen; // remapped for this screen
 		t[1].ti_Data = (ULONG)scr;
 		t[2].ti_Tag = TAG_DONE;
@@ -139,6 +139,10 @@ void fm_icons_load(struct Screen *scr, const char *dir, const char *name,
 		if (!e->dob && !dir[0]) { // a volume without Disk.info
 			t[0].ti_Tag = ICONGETA_GetDefaultType;
 			t[0].ti_Data = WBDISK;
+			e->dob = GetIconTagList(0, t);
+		} else if (!e->dob && tool && has_info != 1) {
+			t[0].ti_Tag = ICONGETA_GetDefaultType; // a program
+			t[0].ti_Data = WBTOOL;                 // without .info
 			e->dob = GetIconTagList(0, t);
 		}
 		e->laid = e->dob != 0;

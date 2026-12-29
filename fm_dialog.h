@@ -60,6 +60,34 @@ int fm_confirm(struct Window *parent, const char *line1, const char *line2,
 int fm_popup(struct Window *parent, WORD x, WORD y,
 	     const char *const items[], const UBYTE enabled[], int n);
 
+// A tooltip (change ui-polish): text in a small framed box centred on
+// screen x, with its top at screen y, kept on the screen. It never takes
+// the focus and has no input. fm_tip_close(NULL) does nothing.
+struct Window *fm_tip_open(WORD x, WORD y, const char *text);
+void fm_tip_close(struct Window *tip);
+
+// fm_popup for the keyboard menus (change ui-polish). start >= 0 puts the
+// cursor on the first enabled item from there (a popup opened by a key).
+// lr is a set of FM_POPUP_KEY_* bits: Left, Right and Esc then return
+// FM_POPUP_LEFT / _RIGHT / _ESC (a click elsewhere still returns -1), so
+// the caller can move between menu levels; without its bit Left and Right
+// do nothing and Esc returns -1. at (may be NULL) receives where the popup was and its
+// cursor row: the next level opens beside it.
+#define FM_POPUP_KEY_LEFT  1
+#define FM_POPUP_KEY_RIGHT 2
+#define FM_POPUP_KEY_ESC   4
+#define FM_POPUP_LEFT  (-3)
+#define FM_POPUP_RIGHT (-4)
+#define FM_POPUP_ESC   (-5)
+struct fm_popup_at {
+	WORD x, y, w; // the popup window (screen)
+	WORD cur_y;   // screen y of the cursor row
+	int cur;      // the cursor row, or -1
+};
+int fm_popup_ex(struct Window *parent, WORD x, WORD y,
+		const char *const items[], const UBYTE enabled[], int n,
+		int start, int lr, struct fm_popup_at *at);
+
 // Protection bits editor: one checkbox per flag in avail (h s p a r w e d,
 // KS1.3 List order); a click or the flag's letter toggles it, Return = OK,
 // Esc = Cancel. `what` is the header line (file name or item count).
@@ -78,7 +106,7 @@ int fm_ask_diskcopy(struct Window *parent, const char *const names[], int n,
 // for information only. Lines can be redrawn while it is open (live
 // counts); fm_card_poll() lets the caller keep working until the user
 // closes it with OK, the close gadget, Return or Esc. One card at a time.
-#define FM_CARD_MAX_LINES 12
+#define FM_CARD_MAX_LINES 14 // with topaz 9, 14 lines fit a 200-line screen
 int fm_card_open(struct Window *parent, const char *title, int lines);
 void fm_card_line(int i, const char *label, const char *value);
 // A bar over the value column of line i: part of whole filled.

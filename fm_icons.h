@@ -29,9 +29,11 @@ int fm_icons_state(const char *name);
 // exist (1), known not to (0), or unknown (-1); without one, icon.library
 // 44+ gives the default icon for the type, earlier versions none. Marks
 // the entry FM_ICON_NONE when there is nothing to show (or chip memory is
-// low). Quiet: no requesters.
+// low). tool: the entry is a program, so without its own .info it gets
+// the default tool icon instead of the default project icon (44+; change
+// ui-polish). Quiet: no requesters.
 void fm_icons_load(struct Screen *scr, const char *dir, const char *name,
-		   int has_info, int is_dir);
+		   int has_info, int is_dir, int tool);
 
 // Draw entry name's icon centred in the area (x, y, FM_ICON_AREA_W x
 // FM_ICON_AREA_H) of rp: its selected look if selected. Returns 0 when
