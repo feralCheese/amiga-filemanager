@@ -4,6 +4,11 @@
 $dir = if ($env:FM_SHOTS) { $env:FM_SHOTS } else { Join-Path $env:TEMP 'fm-shots' }
 New-Item -ItemType Directory -Force $dir | Out-Null
 $shot = Join-Path $PSScriptRoot 'shot.ps1'
+# The program's file names on the floppies (no extension, as Amiga programs
+# have none): the 68000 and 68020/030 builds are FileManager on their own
+# disks, the 68040/060 build is FileManager040 beside the 030 build.
+$FmExe    = 'FileManager'
+$FmExe040 = 'FileManager040'
 . (Join-Path $PSScriptRoot '..\uae-input.ps1')
 
 function Shot([string]$Name) { & $shot -Out (Join-Path $dir "$Name.png") }
@@ -39,6 +44,6 @@ function Setup-K13 {
   foreach ($c in 'df1:c/assign C: df1:c', 'assign LIBS: df1:libs', 'assign SYS: df1:') {
     Send-Text $c; Send-Keys RETURN; Start-Sleep 4
   }
-  Send-Text 'filemanager.exe'; Send-Keys RETURN; Start-Sleep 20
+  Send-Text $FmExe; Send-Keys RETURN; Start-Sleep 20
   Ensure-Capture
 }

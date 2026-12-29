@@ -201,7 +201,7 @@ __asm__(
 	"	.asciz \"CON:20/30/600/40/File Manager\"\n"
 	"fm_cpu_msg:\n"
 	"	.ascii \"filemanager: this build needs a 68020 or better;"
-	" use filemanager.exe (the 68000 build).\\n\"\n"
+	" use the 68000 build.\\n\"\n"
 	"fm_cpu_msg_end:\n"
 	"	.even\n"
 	"	.popsection\n");

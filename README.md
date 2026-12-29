@@ -1,0 +1,115 @@
+# File Manager for the Amiga
+
+An Explorer-style file manager for AmigaOS. A tree of drives and drawers is
+on the left, and the contents of the chosen drawer are on the right. It runs
+on everything from a stock Amiga 500 (68000, Kickstart 1.3, 512K) up to
+68060 systems with AmigaOS 3.2. On faster machines with more memory and a
+newer Kickstart it gets extra features, but the same program still runs on
+the A500.
+
+It is written in C for the Amiga's own libraries, without a C library, and
+draws its own interface so that it looks and works the same on Kickstart
+1.3 and 3.x.
+
+## Features
+
+- **Tree and pane:** the computer at the root of the tree, with every
+  mounted drive under it. Each drive shows an icon for its kind (floppy,
+  hard disk, CD, RAM, network/host). The pane fills in as a drawer is read,
+  so large drawers and slow floppies never block the window.
+- **Views:** Icons, List and Details. Large Icons, which shows the files' own
+  Workbench icons, is available on 1 MB+ systems with Kickstart 2.0+. You
+  can sort by name, size, date or type, or leave a drawer in disk order.
+  Each folder remembers its view and sort.
+- **File operations:** Open, Copy, Move, Rename, Delete, New Drawer, Copy To
+  and Move To with a drawer picker, and editing of protection bits. Batch
+  operations show progress and can be cancelled.
+- **Clipboard and drag and drop:** cut, copy and paste. Drag and drop works
+  within a window, between File Manager windows, and with Workbench.
+- **Archives as folders:** ZIP and LHA/LZH archives are browsed like
+  drawers. Supported methods:
+  - ZIP: stored and deflate.
+  - LHA: every LHA method (lh0 to lh7 and lhx) and LArc's lzs, lz5 and
+    lz4.
+
+  You can extract from archives and create new ones ("Create ZIP...",
+  "Create LHA...").
+- **Address toolbar:** Back, Forward, Up and Refresh, plus a location field
+  that takes typed paths, volume names, drive names and assigns.
+- **Follows the system:** shows disks as they are inserted or removed, and,
+  on Kickstart 2.0 and later, refreshes a drawer when another program
+  changes it. It never puts up an "insert volume" requester for a disk that
+  has gone.
+- **Search:** finds files in a drawer and, optionally, its subdrawers, with
+  results shown as they are found.
+- **Properties:** cards for the computer (chipset, Kickstart, CPU, memory),
+  drives (capacity, used and free space), drawers and files.
+
+## Builds
+
+There are three builds, all with the same features:
+
+| File | CPU | Use on |
+|---|---|---|
+| `FileManager` (68000 build) | 68000 or better | any Amiga, Kickstart 1.3 or later, 512K |
+| `FileManager` (68020/030 build) | 68020 or better | accelerated Amigas |
+| `FileManager040` | 68040/68060 | 68040 and 68060 systems |
+
+- The 68000 build is optimised for size, so that it fits a 512K machine. The
+  accelerated builds are optimised for speed.
+- An accelerated build refuses to start on a plain 68000 and says to use the
+  68000 build.
+- Earlier versions called the program `filemanager.exe`. If a script or
+  menu of yours starts it by that name, change it to `FileManager`.
+
+## Building
+
+You need:
+
+- Windows with PowerShell 5.1.
+- Visual Studio Code with the
+  [Amiga C/C++ Compile, Debug & Profile](https://marketplace.visualstudio.com/items?itemName=BartmanAbyss.amiga-debug)
+  extension. It provides `m68k-amiga-elf-gcc`, GNU make, `elf2hunk` and
+  `exe2adf`. Its path is set at the top of `tools/make-adf.ps1`.
+
+Then:
+
+```powershell
+.\tools\make-adf.ps1             # 68000 build: out\FileManager and two boot floppies
+.\tools\make-adf.ps1 -Cpu 68030  # out\030\FileManager
+.\tools\make-adf.ps1 -Cpu 68060  # out\060\FileManager040
+.\tools\make-adf.ps1 -Cpu all    # all three, plus two floppies for real hardware
+```
+
+- The floppies (`filemanager*.adf`) are written to the `winuae` folder
+  beside the project. Each one boots straight into File Manager.
+- `filemanager-uat.adf` (68000) and `filemanager-uat-accel.adf` (68020/030,
+  with `FileManager040` alongside) are meant for trying it on real
+  hardware.
+- `-Report` makes a test build that prints memory and volume reports on the
+  CLI. Normal builds are silent.
+- The Makefile also writes `FileManager.exe` beside each program. This is
+  the same file, for the VS Code debugger, which only starts files named
+  `.exe`. It never goes on a floppy.
+
+## Testing
+
+`tools/tests` holds scripts that drive WinUAE:
+
+- They boot the floppies, type and click through the program, and take
+  screenshots.
+- They need WinUAE and Kickstart ROMs (not included).
+- They use the configurations in the `winuae` folder beside the project.
+
+The Python checks compare what the Amiga extracted or created with host
+tools:
+
+- `check-lha-host.py` tests the LHA code on the PC.
+- `check-lha-adf.py` and `check-extract.py` read the results back out of the
+  floppy images.
+
+## Licence
+
+File Manager is free software: you can redistribute it and/or modify it
+under the terms of the GNU General Public License as published by the Free
+Software Foundation, version 3. See [LICENSE](LICENSE).

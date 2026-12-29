@@ -1,8 +1,8 @@
 # Amiga File Manager - build file per amiga/README-targets.md conventions.
 # CPU/FPU selectable from the command line or VS Code tasks:
-#   make program=out/filemanager                  (stock A500, default)
-#   make CPU=68030 OBJDIR=obj/030 program=out/030/filemanager   (A500 + 030)
-#   make CPU=68060 OBJDIR=obj/060 program=out/060/filemanager   (060 / Vampire)
+#   make program=out/FileManager                  (stock A500, default)
+#   make CPU=68030 OBJDIR=obj/030 program=out/030/FileManager   (A500 + 030)
+#   make CPU=68060 OBJDIR=obj/060 program=out/060/FileManager040 (060 / Vampire)
 # The program has no floating point, so FPUFLAGS stays empty (README's
 # -m68040 for 030 FPU code would retarget the integer code to the 040).
 # Each CPU needs its own OBJDIR (and existing output directories):
@@ -55,18 +55,28 @@ CCFLAGS  += -flto-partition=one
 ASFLAGS   = -mcpu=$(CPU) -g --register-prefix-optional -I$(SDKDIR)
 LDFLAGS   = -Wl,--emit-relocs,--gc-sections,-Ttext=0,-Map=$(program).map
 
-program = out/filemanager
+program = out/FileManager
 OUT = $(program)
 CC = m68k-amiga-elf-gcc
 AS = m68k-amiga-elf-as
 
-all: $(OUT).exe
+# The program is $(OUT), with no extension: Amiga programs have none.
+# $(OUT).exe is the same file for the VS Code Amiga debugger, which only
+# starts "<program>.exe"; it never goes on a floppy.
+all: $(OUT) $(OUT).exe
 
 # -s: no HUNK_SYMBOL (20K of names only a debugger reads; the ELF keeps
 # them for debugging).
-$(OUT).exe: $(OUT).elf
-	$(info Elf2Hunk $(program).exe)
-	@elf2hunk $(OUT).elf $(OUT).exe -s
+$(OUT): $(OUT).elf
+	$(info Elf2Hunk $(program))
+	@elf2hunk $(OUT).elf $(OUT) -s
+
+$(OUT).exe: $(OUT)
+ifdef WINDOWS
+	@copy /y /b $(subst /,\,$(OUT)) $(subst /,\,$(OUT)).exe >nul
+else
+	@cp $(OUT) $(OUT).exe
+endif
 
 $(OUT).elf: $(objects)
 	$(info Linking $(program).elf)

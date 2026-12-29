@@ -6,8 +6,8 @@ use UAT disk 1 (filemanager-uat.adf) there.
 After Quit (Right-Amiga+Q) you are at the CLI. Type one of
 these to run a build for your CPU:
 
-  filemanager.exe   68020/68030 build
-  filemanager060    68040/68060 build
+  FileManager      68020/68030 build
+  FileManager040   68040/68060 build
 
 They have the same features as the 68000 build on disk 1,
 compiled for speed instead of size.

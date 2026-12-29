@@ -1,4 +1,5 @@
-# Builds filemanager.exe for a CPU target and packs it onto boot floppies
+# Builds FileManager (no extension: Amiga programs have none; the 040/060
+# build is FileManager040) for a CPU target and packs it onto boot floppies
 # (winuae\*.adf) whose s:startup-sequence runs it.
 #   .\tools\make-adf.ps1               68000 (stock A500): filemanager.adf
 #                                      (KS1.3) + filemanager-k3x.adf (KS3.x)
@@ -28,10 +29,10 @@ $env:PATH = "$ext;$ext\opt\bin;$env:PATH"
 $data = "$root\tools\tests\adfdata"
 $k3x  = "$winuae\k3x-extra"
 $targets = @{
-    '68000' = @{ sub = '';    floppies = @(@{ name = 'filemanager.adf';     dirs = @($data) },
+    '68000' = @{ sub = '';    exe = 'FileManager';    floppies = @(@{ name = 'filemanager.adf';     dirs = @($data) },
                                            @{ name = 'filemanager-k3x.adf'; dirs = @($data, $k3x) }) }
-    '68030' = @{ sub = '030'; floppies = @(@{ name = 'filemanager-030.adf'; dirs = @($data) }) }
-    '68060' = @{ sub = '060'; floppies = @(@{ name = 'filemanager-060.adf'; dirs = @($data, $k3x) }) }
+    '68030' = @{ sub = '030'; exe = 'FileManager';    floppies = @(@{ name = 'filemanager-030.adf'; dirs = @($data) }) }
+    '68060' = @{ sub = '060'; exe = 'FileManager040'; floppies = @(@{ name = 'filemanager-060.adf'; dirs = @($data, $k3x) }) }
 }
 $cpus = if ($Cpu -eq 'all') { @('68000', '68030', '68060') } else { @($Cpu) }
 
@@ -43,27 +44,34 @@ try {
         $obj = if ($t.sub) { "obj\$($t.sub)" } else { 'obj' }
         if ($Report) { $obj = if ($t.sub) { "obj\$($t.sub)-report" } else { 'obj\report' } }
         $mk = @("CPU=$c", "OBJDIR=$($obj -replace '\\', '/')",
-                "program=$($out -replace '\\', '/')/filemanager")
+                "program=$($out -replace '\\', '/')/$($t.exe)")
         if ($Report) { $mk += 'DEFS=-DFM_REPORT' }
         New-Item -ItemType Directory -Force $out, $obj | Out-Null
         # Both variants link to the same out\ files, and make cannot tell
         # which one is there: always relink.
-        Remove-Item -Force "$out\filemanager.elf" -ErrorAction SilentlyContinue
+        Remove-Item -Force "$out\$($t.exe).elf" -ErrorAction SilentlyContinue
+        # Builds before the rename were filemanager.exe and .elf: drop them,
+        # so a stale copy is never picked up.
+        Remove-Item -Force "$out\filemanager.exe", "$out\filemanager.elf",
+            "$out\filemanager.map", "$out\filemanager.s" -ErrorAction SilentlyContinue
         # exe2adf/lto print on stderr; PS 5.1 turns that into error records
         # unless it is forced to plain output.
         & gnumake @mk 2>&1 | Out-String | Write-Host
         if ($LASTEXITCODE -ne 0) { throw "build failed ($c)" }
         # elf2hunk mishandles 32-bit PC-relative code relocations (see the
         # Makefile): refuse an executable that has any.
+        # Missing files must fail here, not pass the checks unread.
+        $elf = "$out\$($t.exe).elf"
+        if (-not (Test-Path "$out\$($t.exe)") -or -not (Test-Path $elf)) { throw "$c build: $out\$($t.exe) or its .elf is missing" }
         $sect = ''; $bad = 0
-        foreach ($l in (& m68k-amiga-elf-readelf -rW "$out\filemanager.elf")) {
+        foreach ($l in (& m68k-amiga-elf-readelf -rW $elf)) {
             if ($l -match "Relocation section '([^']+)'") { $sect = $Matches[1] }
             elseif ($sect -eq '.rela.text' -and $l -match 'R_68K_PC32') { $bad++ }
         }
         if ($bad) { throw "$c build has $bad R_68K_PC32 code relocations: elf2hunk would corrupt them" }
         # AmigaDOS starts a program at the first byte of its code: that must
         # be _start (main.c), whose CPU check has to run before any 68020 code.
-        $entry = & m68k-amiga-elf-nm "$out\filemanager.elf" | Where-Object { $_ -match ' T _start$' }
+        $entry = & m68k-amiga-elf-nm $elf | Where-Object { $_ -match ' T _start$' }
         if ($entry -notmatch '^0+ ') { throw "$c build: _start is not the first code ($entry)" }
         foreach ($v in $t.floppies) {
             # exe2adf -d copies a folder's contents to the floppy root, so
@@ -74,7 +82,7 @@ try {
             foreach ($d in $v.dirs) {
                 if (Test-Path $d) { Copy-Item -Recurse -Force "$d\*" $stage }
             }
-            $log = & "$ext\exe2adf.exe" -i "$root\$out\filemanager.exe" `
+            $log = & "$ext\exe2adf.exe" -i "$root\$out\$($t.exe)" `
                 -a "$winuae\$($v.name)" `
                 -l "FILEMANAGER" -k -d $stage 2>&1 | Out-String
             Write-Host $log
@@ -89,7 +97,7 @@ try {
     #                              1.3 boot disk has no If/FailAt to choose
     #                              by CPU)
     #   filemanager-uat-accel.adf  boots the 68020/030 build; the 040/060
-    #                              build runs from the CLI as filemanager060
+    #                              build runs from the CLI as FileManager040
     # Each has a README.txt (tools\uat-readme.txt, tools\uat-accel-readme.txt)
     # saying which is which, and the small test archives.
     if ($Cpu -eq 'all') {
@@ -111,9 +119,9 @@ try {
             if ($LASTEXITCODE -ne 0 -or $log -match '\[ERROR\]') { throw "exe2adf ($name) failed - does everything fit?" }
             Write-Host "OK: $name updated ($what)"
         }
-        Make-Uat 'filemanager-uat.adf' "$root\out\filemanager.exe" 'uat-readme.txt' @{} '68000 boot'
-        Make-Uat 'filemanager-uat-accel.adf' "$root\out\030\filemanager.exe" 'uat-accel-readme.txt' `
-            @{ 'filemanager060' = "$root\out\060\filemanager.exe" } '030 boot + 060'
+        Make-Uat 'filemanager-uat.adf' "$root\out\FileManager" 'uat-readme.txt' @{} '68000 boot'
+        Make-Uat 'filemanager-uat-accel.adf' "$root\out\030\FileManager" 'uat-accel-readme.txt' `
+            @{ 'FileManager040' = "$root\out\060\FileManager040" } '030 boot + 060'
     }
 } finally {
     Pop-Location

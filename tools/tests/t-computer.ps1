@@ -27,7 +27,7 @@ Send-Keys 'APPS+x'; Start-Sleep 1           # clear the string gadget
 Send-Text $Name; Send-Keys RETURN; Start-Sleep 8
 Shot "${Tag}_2_renamed"
 Send-Keys 'APPS+q'; Start-Sleep 6
-Send-Text 'filemanager.exe'; Send-Keys RETURN; Start-Sleep 30
+Send-Text $FmExe; Send-Keys RETURN; Start-Sleep 30
 Shot "${Tag}_3_restart"
 # Right-click the root row (first tree row, left of the pane).
 # Keyboard-mouse steps are larger on the KS3.x configs' screen.

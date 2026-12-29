@@ -19,14 +19,14 @@ function Boot-Root { # details view, tree on FILEMANAGER:
 
 if (-not $Part2Only) {
   # Part 1: everything on FILEMANAGER: -> Test.zip (C, S, ZipTest with all
-  # its archives and the drawer Folder.zip, filemanager.exe).
+  # its archives and the drawer Folder.zip, FileManager).
   Boot-Root
   Send-Keys TAB; Start-Sleep 1
   Send-Keys 'APPS+a'; Start-Sleep 2
   Send-Keys 'APPS+p'; Start-Sleep 4         # Create Archive (prefilled)
   Send-Keys 'APPS+x'; Send-Text 'Test.zip'; Send-Keys RETURN; Start-Sleep 240
   Shot 't63_1_packed'                       # "Packed 4 of 4"
-  # Pane: C S ZipTest filemanager.exe Test.zip
+  # Pane: C S ZipTest FileManager Test.zip
   Send-Keys DOWN 4; Start-Sleep 2
   Send-Keys 'APPS+y'; Start-Sleep 170       # Test Archive
   Shot 't63_2_tested'                       # "Test OK: 15 files intact"
@@ -37,7 +37,7 @@ if (-not $Part2Only) {
   Send-Keys RETURN; Start-Sleep 270
   Shot 't63_3_extracted'                    # "Copied 4 of 4"
   # Damaged archives. ZipTest pane: C Folder.zip S ZipTest amiga comment
-  # corrupt crcbad deflate dos filemanager.exe inflbad many mixed notzip
+  # corrupt crcbad deflate dos FileManager inflbad many mixed notzip
   Send-Keys DOWN; Start-Sleep 30
   Send-Keys TAB; Start-Sleep 1
   Send-Keys DOWN 7; Start-Sleep 2; Send-Keys 'APPS+y'; Start-Sleep 40
@@ -46,14 +46,14 @@ if (-not $Part2Only) {
   Shot 't63_5_inflbad'
   Send-Keys UP 5; Start-Sleep 2; Send-Keys 'APPS+y'; Start-Sleep 30
   Shot 't63_6_corrupt'                      # "Test: docs - damaged archive"
-  # Cancel: C + filemanager.exe -> Cancel.zip, Esc while the exe packs.
+  # Cancel: C + FileManager -> Cancel.zip, Esc while the exe packs.
   Send-Keys TAB; Start-Sleep 1
   for ($i = 0; $i -lt 3; $i++) { Send-Keys UP; Start-Sleep 10 }  # FILEMANAGER:
   Start-Sleep 10
   Send-Keys TAB; Start-Sleep 1
   Send-Keys SPACE; Start-Sleep 1            # C
   Send-Keys 'LCTRL+DOWN' 3; Start-Sleep 1
-  Send-Keys SPACE; Start-Sleep 1            # filemanager.exe
+  Send-Keys SPACE; Start-Sleep 1            # FileManager
   Send-Keys 'APPS+p'; Start-Sleep 4
   Send-Keys 'APPS+x'; Send-Text 'Cancel.zip'; Send-Keys RETURN; Start-Sleep 25
   Send-Keys ESC; Start-Sleep 25

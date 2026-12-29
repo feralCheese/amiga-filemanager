@@ -6,7 +6,7 @@
   2. FILEMANAGER:Out/gpl-2 (out of LhaTest/lh7.lzh, -lh7-, 64K history on
      a 512K A500) equals the reference (delharc manifest);
   3. FILEMANAGER:New.lha, created on the Amiga with "Create LHA" from C and
-     filemanager.exe, extracts byte-identically with delharc AND lhasa to
+     FileManager, extracts byte-identically with delharc AND lhasa to
      the files on the floppy, and carries their protection bits.
 
 Usage: python -I check-lha-adf.py [ADF]   (default winuae/filemanager.adf)
@@ -135,7 +135,7 @@ try:
         arch = os.path.join(tmp, "New.lha")
         open(arch, "wb").write(content(n))
         want = {"c/" + k: v for k, v in walk(lookup("C")).items()}
-        want["filemanager.exe"] = content(lookup("filemanager.exe"))
+        want["FileManager"] = content(lookup("FileManager"))
         for tool, exe in (("delharc", DELHARC), ("lhasa", LHASA)):
             od = os.path.join(tmp, tool)
             os.makedirs(od)

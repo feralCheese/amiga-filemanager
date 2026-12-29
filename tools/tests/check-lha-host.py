@@ -132,7 +132,7 @@ def lh23(tmp):
     r = random.Random(7)
     words = ["".join(r.choice("abcdefghijklmnopqrstuvwxyz")
                      for _ in range(r.randint(2, 9))) for _ in range(3000)]
-    exe = os.path.join(HERE, "..", "..", "out", "filemanager.exe")
+    exe = os.path.join(HERE, "..", "..", "out", "FileManager")
     inputs = {
         "text": " ".join(r.choice(words) for _ in range(90000)).encode(),
         "random": bytes(r.getrandbits(8) for _ in range(60000)),

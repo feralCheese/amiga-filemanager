@@ -9,7 +9,7 @@ if ($Assign) { # KS1.3: Run and icon.library come from the Workbench disk
   Send-Keys 'APPS+q'; Start-Sleep 3
   Send-Text "df1:c/assign C: df1:c"; Send-Keys RETURN; Start-Sleep 4
   Send-Text "df1:c/assign LIBS: df1:libs"; Send-Keys RETURN; Start-Sleep 4
-  Send-Text "filemanager.exe"; Send-Keys RETURN; Start-Sleep 20
+  Send-Text $FmExe; Send-Keys RETURN; Start-Sleep 20
   Ensure-Capture
 }
 Send-Keys 'APPS+3'; Send-Keys DOWN 2; Start-Sleep 30

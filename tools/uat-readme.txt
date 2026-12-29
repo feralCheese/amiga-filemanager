@@ -2,7 +2,7 @@ FILE MANAGER - UAT DISK 1 (68000)
 
 The disk boots the 68000 build, which runs on every Amiga
 (Kickstart 1.3 or later, 512K or more). After Quit
-(Right-Amiga+Q) you are at the CLI; type filemanager.exe to
+(Right-Amiga+Q) you are at the CLI; type FileManager to
 run it again.
 
 The 68020/030 and 68040/060 builds are on UAT disk 2
