@@ -28,6 +28,26 @@ disk expanded in the tree and the context menu of its System drawer](docs/screen
 *The same program on a stock Amiga 500 (68000, Kickstart 1.3, 512K,
 emulated), with the Workbench 1.3 disk in DF1.*
 
+## Download
+
+Each disk below is a bootable floppy image (ADF) that starts File Manager
+straight away. Write it to a floppy, put it on a Gotek, or insert it in an
+emulator.
+
+| Disk | For | Download |
+|---|---|---|
+| 68000 | Every Amiga: Kickstart 1.3 or later, 512K or more | [filemanager-uat.adf](https://github.com/feralCheese/amiga-filemanager/releases/download/v1.1/filemanager-uat.adf) |
+| 68020/030 | A 68020 or 68030 and 1 MB or more | [filemanager-uat-030.adf](https://github.com/feralCheese/amiga-filemanager/releases/download/v1.1/filemanager-uat-030.adf) |
+| 68040/060 | A 68040 or 68060 and 1 MB or more | [filemanager-uat-060.adf](https://github.com/feralCheese/amiga-filemanager/releases/download/v1.1/filemanager-uat-060.adf) |
+
+- All three have the same features. The 68020+ builds are compiled for
+  speed.
+- After Quit (Right-Amiga+Q) you are at the CLI. Type `FileManager` (on the
+  68040/060 disk, `FileManager040`) to start it again.
+- To install it, copy the program from the disk to your hard disk.
+- Older and newer versions are on the
+  [Releases](https://github.com/feralCheese/amiga-filemanager/releases) page.
+
 ## Features
 
 - **Tree and pane:** the computer at the root of the tree, with every
