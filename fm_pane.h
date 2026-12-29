@@ -44,6 +44,9 @@ void fm_pane_detach(void);
 
 // Start listing path ("" = the computer: mounted volumes).
 void fm_pane_open(const char *path);
+// Show path as an empty location without opening it: a drive without a
+// usable disk (change tree-improvements). Nothing is read, nothing asked.
+void fm_pane_open_empty(const char *path);
 // Read the shown drawer again in place (change auto-refresh): the scroll
 // position, the selection (by name, for entries still there) and the
 // cursor are kept; the new listing paints over the old one. Returns 0

@@ -20,6 +20,7 @@
 #include <dos/filehandler.h>
 #include <inline/dos.h>
 #include <inline/exec.h>
+#include <dos/dos.h>
 
 extern struct ExecBase *SysBase;
 
@@ -362,6 +363,99 @@ int fm_doslist_drive_kind(const char *dev) {
 	}
 	Permit();
 	return kind < 0 ? FM_DRIVE_HD : kind;
+}
+
+// ---- drives without a usable disk (change tree-improvements) ------------------
+
+// A device node that is a disk drive: its startup is a FileSysStartupMsg
+// naming an exec device, with a readable environment. (Handlers such as
+// CON:, SER: or PRT: keep a number or a string there instead.)
+static int is_disk_drive(struct DosList *d) {
+	struct DeviceNode *dn = (struct DeviceNode *)d;
+	ULONG st = (ULONG)dn->dn_Startup;
+	struct FileSysStartupMsg *fs;
+	char dev[32];
+	int l;
+
+	if (st <= 0x400 || !readable(st << 2))
+		return 0;
+	fs = (struct FileSysStartupMsg *)addr_of((BPTR)st);
+	if (!bstr_ok(fs->fssm_Device, dev, (int)sizeof(dev))
+	    || !readable(addr_of(fs->fssm_Environ)))
+		return 0;
+	l = (int)strlen(dev);
+	return l > 7 && has_ci(dev + l - 7, ".device");
+}
+
+// What the handler at port says about its disk: id_DiskType from
+// ACTION_DISK_INFO, sent the way DoPkt does (which 1.3 lacks), replying
+// to this process's own port. -2 when the packet failed.
+static LONG disk_type(struct MsgPort *port) {
+	static struct StandardPacket sp __attribute__((aligned(4)));
+	static struct InfoData id __attribute__((aligned(4)));
+	struct Process *me = (struct Process *)FindTask(0);
+	struct MsgPort *reply = &me->pr_MsgPort;
+
+	memset(&sp, 0, sizeof(sp));
+	memset(&id, 0, sizeof(id));
+	sp.sp_Msg.mn_Node.ln_Name = (char *)&sp.sp_Pkt;
+	sp.sp_Msg.mn_ReplyPort = reply;
+	sp.sp_Pkt.dp_Link = &sp.sp_Msg;
+	sp.sp_Pkt.dp_Port = reply;
+	sp.sp_Pkt.dp_Type = ACTION_DISK_INFO;
+	sp.sp_Pkt.dp_Arg1 = (LONG)((ULONG)&id >> 2);
+	PutMsg(port, &sp.sp_Msg);
+	WaitPort(reply);
+	GetMsg(reply);
+	return sp.sp_Pkt.dp_Res1 ? id.id_DiskType : -2;
+}
+
+int fm_doslist_empty_drives(char dev[][FM_DEV_NAME], UBYTE state[], int max) {
+	static struct MsgPort *port[16];
+	BPTR p;
+	int n = 0, guard = 0, i;
+
+	if (!DOSBase || max <= 0)
+		return 0;
+	if (max > 16)
+		max = 16;
+	// Collect under Forbid (names and handler ports); ask outside it.
+	Forbid();
+	if (fm_doslist_find()) {
+		p = (BPTR)(head_addr >> 2);
+		while (p && n < max && guard++ < DOSLIST_MAX_NODES) {
+			struct DosList *d = (struct DosList *)addr_of(p);
+			if (d->dol_Type == FM_DOSL_DEVICE && d->dol_Task
+			    && is_disk_drive(d)
+			    && copy_bstr(d->dol_Name, dev[n], FM_DEV_NAME) > 0) {
+				// Not when a mounted volume is served by it.
+				BPTR q = (BPTR)(head_addr >> 2);
+				int g = 0, used = 0;
+				while (q && g++ < DOSLIST_MAX_NODES && !used) {
+					struct DosList *v = (struct DosList *)addr_of(q);
+					used = v->dol_Type == FM_DOSL_VOLUME
+					       && v->dol_Task == d->dol_Task;
+					q = v->dol_Next;
+				}
+				if (!used)
+					port[n++] = d->dol_Task;
+			}
+			p = d->dol_Next;
+		}
+	}
+	Permit();
+	for (i = 0; i < n; i++) {
+		LONG t = disk_type(port[i]);
+		state[i] = t == ID_NO_DISK_PRESENT || t == -2 ? FM_DISK_NONE
+			   : t == ID_UNREADABLE_DISK		  ? FM_DISK_BAD
+			   : t == ID_NOT_REALLY_DOS || t == ID_KICKSTART_DISK
+			       ? FM_DISK_NOTDOS
+			   // An AmigaDOS type but no volume yet: the disk is
+			   // being read (or validated); the volume follows.
+			   : (t >> 8) == 0x444F53L /* DOS\x */ ? FM_DISK_BUSY
+								: FM_DISK_NOTDOS;
+	}
+	return n;
 }
 
 #ifdef FM_REPORT

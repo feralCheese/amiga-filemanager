@@ -58,7 +58,9 @@ function Find-Ptr([string]$Name) {
         if ($ex -and $x -ge $ex[0] -and $x -le $ex[2] -and $y -ge $ex[1] -and $y -le $ex[3]) { continue }
         $c = $b.GetPixel($x, $y)
         if ($rgb) {
-          if ($c.R -eq $rgb[0] -and $c.G -eq $rgb[1] -and $c.B -eq $rgb[2]) { return @($x, $y) }
+          # Near, not exact: WinUAE's colours shift a little with the
+          # screen mode (255,66,81 one day, 255,70,78 another).
+          if ([math]::Abs($c.R - $rgb[0]) -le 16 -and [math]::Abs($c.G - $rgb[1]) -le 16 -and [math]::Abs($c.B - $rgb[2]) -le 16) { return @($x, $y) }
         } elseif ($c.R -gt 200 -and $c.G -lt 120 -and $c.B -lt 140) { return @($x, $y) }
       }
     }

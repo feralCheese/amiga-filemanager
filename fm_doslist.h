@@ -46,6 +46,14 @@ int fm_doslist_volumes(char name[][FM_MAX_NAME], char dev[][FM_DEV_NAME],
 // are FM_DRIVE_HD (change drive-icons).
 int fm_doslist_drive_kind(const char *dev);
 
+// Disk drives that have no mounted volume (change tree-improvements):
+// no disk, or a disk AmigaDOS cannot use. dev[i] is the drive ("DF1", no
+// ':'), state[i] FM_DISK_*. Only drives whose handler is already running
+// are asked (ACTION_DISK_INFO, which the handler answers from what it
+// knows): nothing is mounted on demand, no disk is read, no requester.
+// Returns the count.
+int fm_doslist_empty_drives(char dev[][FM_DEV_NAME], UBYTE state[], int max);
+
 // Test builds (FM_REPORT): one line per device node with what it reports
 // (device, unit, DosType, handler) and the kind chosen.
 void fm_doslist_report_drives(void);

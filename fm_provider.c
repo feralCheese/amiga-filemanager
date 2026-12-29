@@ -84,6 +84,101 @@ int fm_provider_canonical(const char *in, char *out) {
 	return FM_ERR_NOTFOUND;
 }
 
+const char *fm_disk_state_text(int state) {
+	switch (state) {
+	case FM_DISK_NONE:   return "No disk";
+	case FM_DISK_NOTDOS: return "Not a DOS disk";
+	case FM_DISK_BAD:    return "Unreadable disk";
+	case FM_DISK_BUSY:   return "Reading disk";
+	}
+	return "";
+}
+
+static int lc(int c) {
+	return c >= 'A' && c <= 'Z' ? c + ('a' - 'A') : c;
+}
+
+// Names without case, runs of digits by value ("DH2" < "DH10").
+static int num_cmp(const char *a, const char *b) {
+	while (*a && *b) {
+		if (*a >= '0' && *a <= '9' && *b >= '0' && *b <= '9') {
+			ULONG x = 0, y = 0;
+			while (*a >= '0' && *a <= '9')
+				x = x * 10 + (ULONG)(*a++ - '0');
+			while (*b >= '0' && *b <= '9')
+				y = y * 10 + (ULONG)(*b++ - '0');
+			if (x != y)
+				return x < y ? -1 : 1;
+			continue;
+		}
+		if (lc(*a) != lc(*b))
+			return lc(*a) < lc(*b) ? -1 : 1;
+		a++;
+		b++;
+	}
+	return *a ? 1 : *b ? -1 : 0;
+}
+
+// Kinds in the order shown: RAM, floppy, hard disk, CD, network.
+static int kind_rank(int kind) {
+	switch (kind) {
+	case FM_DRIVE_RAM:    return 0;
+	case FM_DRIVE_FLOPPY: return 1;
+	case FM_DRIVE_CD:     return 3;
+	case FM_DRIVE_NET:    return 4;
+	}
+	return 2;
+}
+
+static int root_cmp(const struct fm_root *a, const struct fm_root *b) {
+	int r = kind_rank(a->kind) - kind_rank(b->kind);
+	if (r)
+		return r;
+	if (!a->dev[0] != !b->dev[0]) // no drive known: last in its kind
+		return a->dev[0] ? -1 : 1;
+	if (a->dev[0] && (r = num_cmp(a->dev, b->dev)) != 0)
+		return r;
+	return num_cmp(a->name, b->name);
+}
+
+int fm_provider_computer(struct fm_root out[], int max) {
+	static char vname[16][FM_MAX_NAME];
+	static char vdev[16][FM_MAX_DEV];
+	static UBYTE st[16];
+	int n, i, j, k;
+
+	if (max > 16)
+		max = 16;
+	n = fm_provider_roots(vname, vdev, max);
+	for (i = 0; i < n; i++) {
+		memcpy(out[i].name, vname[i], FM_MAX_NAME);
+		memcpy(out[i].dev, vdev[i], FM_MAX_DEV);
+		out[i].state = FM_DISK_OK;
+	}
+	for (i = 0; i < provider_count && n < max; i++) {
+		if (!providers[i]->empty_drives)
+			continue;
+		k = providers[i]->empty_drives(vdev, st, max - n);
+		for (j = 0; j < k; j++, n++) {
+			memcpy(out[n].name, vdev[j], FM_MAX_DEV);
+			out[n].name[FM_MAX_DEV - 1] = 0;
+			memcpy(out[n].dev, vdev[j], FM_MAX_DEV);
+			out[n].state = st[j];
+		}
+	}
+	for (i = 0; i < n; i++)
+		out[i].kind = (UBYTE)(out[i].dev[0]
+				      ? fm_provider_drive_kind(out[i].dev)
+				      : FM_DRIVE_HD);
+	for (i = 1; i < n; i++) { // a dozen entries: insertion sort
+		struct fm_root t = out[i];
+		for (j = i; j > 0 && root_cmp(&t, &out[j - 1]) < 0; j--)
+			out[j] = out[j - 1];
+		out[j] = t;
+	}
+	return n;
+}
+
 const struct fm_provider_ops *fm_provider_archiver(int k) {
 	int i;
 	for (i = 0; i < provider_count; i++)

@@ -21,8 +21,9 @@
 #define TN_VOLUME   0x08
 #define TN_ERROR    0x10 // last read failed
 #define TN_ARCHIVE  0x20 // a file another provider browses ("x.zip/")
+#define TN_NODISK   0x40 // a drive without a usable disk: "DF1: (No disk)"
 
-#define MAX_VOLUMES 12
+#define MAX_VOLUMES 16
 
 struct tnode {
 	char name[FM_MAX_NAME];  // volume name (no ':') or directory name
@@ -31,18 +32,26 @@ struct tnode {
 	UBYTE depth, flags;
 };
 
-// Volumes' drive kinds (FM_DRIVE_*, change drive-icons), beside the nodes
-// rather than in them: only the root's children need one, and a byte per
-// node would cost the baseline tree nodes. Set by load_volumes.
-static struct { UWORD node; UBYTE kind; } vol_kind[MAX_VOLUMES];
+// Volumes' drive kinds (FM_DRIVE_*, change drive-icons) and, for drives
+// without a usable disk, their FM_DISK_* state (change tree-improvements),
+// beside the nodes rather than in them: only the root's children need
+// them, and bytes per node would cost the baseline tree nodes. Set by
+// load_volumes.
+struct vol_info { UWORD node; UBYTE kind, state; };
+static struct vol_info vol_kind[MAX_VOLUMES];
 static int nvol_kind;
 
-static int drive_of(UWORD n) {
+static const struct vol_info *vol_of(UWORD n) {
 	int i;
 	for (i = 0; i < nvol_kind; i++)
 		if (vol_kind[i].node == n)
-			return vol_kind[i].kind;
-	return FM_DRIVE_HD;
+			return &vol_kind[i];
+	return 0;
+}
+
+static int drive_of(UWORD n) {
+	const struct vol_info *v = vol_of(n);
+	return v ? v->kind : FM_DRIVE_HD;
 }
 
 static struct tnode *nodes;  // carved from FM_POOL_TREE
@@ -50,6 +59,8 @@ static UWORD *visible;       // flattened rows, rebuilt on each change
 static UWORD nmax, nused, free_head, nvisible;
 static UWORD selected, top_row;
 static UWORD hover;        // node boxed while a drag passes over (NONE = off)
+static UWORD mark;         // node boxed while its context menu acts on it
+static UWORD shown_sel;    // the selection the view last scrolled to
 static int last_err;
 static char err_path[FM_MAX_PATH];
 
@@ -58,12 +69,15 @@ static WORD px, py, pw, ph, fw, rh; // ph: the rows (above the hscroller)
 static WORD th; // text line height (font + 2); rows may be taller
 
 // Horizontal scroller under the rows: deep or long names scroll sideways.
+// Vertical scroller on the right (change tree-improvements), like the
+// pane's: always there, a full knob while every row fits.
 #define HSCROLL_H 8
+#define VSCROLL_W 16
 static struct Window *twin;
-static struct Gadget hsb;
-static struct PropInfo hpi;
-static struct Image hknob;
-static int hsb_added, hsb_held;
+static struct Gadget hsb, vsb;
+static struct PropInfo hpi, vpi;
+static struct Image hknob, vknob;
+static int hsb_added, hsb_held, vsb_held;
 static WORD hcol;   // first character column shown
 static WORD maxcol; // columns the widest expanded row needs past the width
 
@@ -144,6 +158,10 @@ static void remove_child(UWORD c) {
 	*link = nodes[c].next;
 	if (is_ancestor(c, selected))
 		selected = p;
+	if (mark != NONE && is_ancestor(c, mark))
+		mark = NONE;
+	if (hover != NONE && is_ancestor(c, hover))
+		hover = NONE;
 	node_free_tree(c);
 }
 
@@ -220,7 +238,9 @@ int fm_tree_reveal(const char *path) {
 	n = find_child(0, comp);
 	if (n == NONE)
 		return 0;
-	while (path[i]) {
+	// A drive without a disk ("DF1: (No disk)" from the pane) has nothing
+	// below it.
+	while (path[i] && !(nodes[n].flags & TN_NODISK)) {
 		for (k = 0; path[i] && path[i] != '/' && k < FM_MAX_NAME - 1; i++)
 			comp[k++] = path[i];
 		comp[k] = 0;
@@ -341,44 +361,69 @@ static void copy_name(char *dst, const char *src) {
 	dst[i] = 0;
 }
 
-// Merge the providers' roots (mounted volumes) into the root's children.
+// A child of the computer root: a volume, or a drive without a disk (the
+// two may share a name, "DF1").
+static UWORD find_root(const char *name, int nodisk) {
+	UWORD c;
+	for (c = nodes[0].child; c != NONE; c = nodes[c].next)
+		if (!(nodes[c].flags & TN_NODISK) == !nodisk
+		    && name_cmp(nodes[c].name, name) == 0)
+			return c;
+	return NONE;
+}
+
+// Merge the computer's drives (mounted volumes, and drives without a
+// usable disk) into the root's children, in the order fm_provider_computer
+// gives: RAM, floppies, hard disks, CD, network, each by drive name.
 static void load_volumes(void) {
-	static char vname[MAX_VOLUMES][FM_MAX_NAME];
-	static char vdev[MAX_VOLUMES][FM_MAX_DEV];
-	int n = fm_provider_roots(vname, vdev, MAX_VOLUMES), i;
-	UWORD c, next;
+	static struct fm_root r[MAX_VOLUMES];
+	static struct vol_info old[MAX_VOLUMES];
+	static UWORD order[MAX_VOLUMES];
+	static char sel_dev[FM_MAX_DEV];
+	int n = fm_provider_computer(r, MAX_VOLUMES), i, k = 0, nold = nvol_kind;
+	UWORD c, next, *link;
 
 	vol_changed = 0;
 	vol_added[0] = vol_removed[0] = 0;
+	memcpy(old, vol_kind, sizeof(old));
 	nvol_kind = 0;
+	// A disk put into the selected empty drive: its volume is selected.
+	sel_dev[0] = 0;
+	if (selected != 0 && selected != NONE && nodes[selected].parent == 0
+	    && (nodes[selected].flags & TN_NODISK))
+		memcpy(sel_dev, nodes[selected].dev, FM_MAX_DEV);
 	for (c = nodes[0].child; c != NONE; c = nodes[c].next)
 		nodes[c].flags &= ~TN_SEEN;
 	for (i = 0; i < n; i++) {
-		c = find_child(0, vname[i]);
+		int nodisk = r[i].state != FM_DISK_OK, j;
+		c = find_root(r[i].name, nodisk);
 		if (c == NONE) {
-			c = add_child(0, vname[i]);
+			c = add_child(0, r[i].name);
 			if (c != NONE) {
 				vol_changed = 1;
-				if (!vol_added[0])
-					copy_name(vol_added, vname[i]);
+				if (!nodisk && !vol_added[0])
+					copy_name(vol_added, r[i].name);
 			}
+		} else if (nodisk) { // "No disk" -> "Not a DOS disk"?
+			for (j = 0; j < nold; j++)
+				if (old[j].node == c && old[j].state != r[i].state)
+					vol_changed = 1;
 		}
 		if (c == NONE)
 			break;
 		nodes[c].flags |= TN_SEEN | TN_VOLUME;
-		// From the drive's device node, once per volume list (memory
-		// only, no disk access).
-		if (nvol_kind < MAX_VOLUMES) {
-			vol_kind[nvol_kind].node = c;
-			vol_kind[nvol_kind++].kind =
-				(UBYTE)fm_provider_drive_kind(vdev[i]);
-		}
+		if (nodisk) // no children: no expander, nothing to read
+			nodes[c].flags |= TN_NODISK | TN_LOADED;
+		vol_kind[nvol_kind].node = c;
+		vol_kind[nvol_kind].kind = r[i].kind;
+		vol_kind[nvol_kind++].state = r[i].state;
+		order[k++] = c;
 		{
-			int k, same = 1;
-			for (k = 0; k < FM_MAX_DEV && same; k++)
-				same = nodes[c].dev[k] == vdev[i][k];
+			int m, same = 1;
+			for (m = 0; m < FM_MAX_DEV && same; m++)
+				same = nodes[c].dev[m] == r[i].dev[m];
 			if (!same) {
-				memcpy(nodes[c].dev, vdev[i], FM_MAX_DEV);
+				memcpy(nodes[c].dev, r[i].dev, FM_MAX_DEV);
 				vol_changed = 1; // the same disk, in another drive
 			}
 		}
@@ -387,12 +432,49 @@ static void load_volumes(void) {
 		next = nodes[c].next;
 		if (!(nodes[c].flags & TN_SEEN)) {
 			vol_changed = 1;
-			if (!vol_removed[0])
+			if (!(nodes[c].flags & TN_NODISK) && !vol_removed[0])
 				copy_name(vol_removed, nodes[c].name);
 			remove_child(c);
 		}
 	}
+	// The drives' order (a volume that appears takes its drive's place).
+	link = &nodes[0].child;
+	for (i = 0; i < k; i++) {
+		*link = order[i];
+		link = &nodes[order[i]].next;
+	}
+	*link = NONE;
+	if (sel_dev[0] && selected == 0)
+		for (c = nodes[0].child; c != NONE; c = nodes[c].next)
+			if (!(nodes[c].flags & TN_NODISK)
+			    && name_cmp(nodes[c].dev, sel_dev) == 0) {
+				selected = c;
+				break;
+			}
 	nodes[0].flags |= TN_LOADED | TN_EXPANDED;
+}
+
+int fm_tree_node_disk(UWORD n) {
+	const struct vol_info *v;
+	if (n == NONE || n == 0 || !(nodes[n].flags & TN_NODISK))
+		return FM_DISK_OK;
+	v = vol_of(n);
+	return v ? v->state : FM_DISK_NONE;
+}
+
+int fm_tree_selected_disk(void) {
+	return fm_tree_node_disk(selected);
+}
+
+int fm_tree_path_disk(const char *path) {
+	char nm[FM_MAX_NAME];
+	int i;
+	for (i = 0; path[i] && path[i] != ':' && i < FM_MAX_NAME - 1; i++)
+		nm[i] = path[i];
+	nm[i] = 0;
+	if (path[i] != ':')
+		return FM_DISK_OK;
+	return fm_tree_node_disk(find_root(nm, 1));
 }
 
 int fm_tree_refresh_volumes(char *added, char *removed) {
@@ -421,7 +503,7 @@ static void refresh_node(UWORD n) {
 }
 
 int fm_tree_init(void) {
-	hover = NONE; // not 0: node 0 is the computer root
+	hover = mark = shown_sel = NONE; // not 0: node 0 is the computer root
 	ULONG bytes = fm_pool_total(FM_POOL_TREE) - fm_pool_used(FM_POOL_TREE);
 	UWORD i;
 
@@ -501,6 +583,13 @@ static int rows_fit(void) {
 	return rh > 0 ? fm_divw(ph, rh) : 0;
 }
 
+// Keep top_row within the rows (after collapsing, removing, resizing).
+static void clamp_top(void) {
+	int fit = rows_fit();
+	if (top_row + fit > nvisible)
+		top_row = (UWORD)(nvisible > fit ? nvisible - fit : 0);
+}
+
 static void scroll_to_selected(void) {
 	int r = row_of(selected), fit = rows_fit();
 	if (r < 0 || fit <= 0)
@@ -509,8 +598,7 @@ static void scroll_to_selected(void) {
 		top_row = (UWORD)r;
 	else if (r >= top_row + fit)
 		top_row = (UWORD)(r - fit + 1);
-	if (top_row + fit > nvisible)
-		top_row = (UWORD)(nvisible > fit ? nvisible - fit : 0);
+	clamp_top();
 }
 
 void fm_tree_layout(struct Window *win, WORD x, WORD y, WORD w, WORD h,
@@ -519,10 +607,12 @@ void fm_tree_layout(struct Window *win, WORD x, WORD y, WORD w, WORD h,
 	rp = win->RPort;
 	px = x;
 	py = y;
-	pw = w;
+	pw = (WORD)(w - VSCROLL_W); // the vertical scroller on the right
 	ph = (WORD)(h - HSCROLL_H - 1);
-	if (hsb_added)
+	if (hsb_added) {
 		RemoveGadget(win, &hsb);
+		RemoveGadget(win, &vsb);
+	}
 	memset(&hsb, 0, sizeof(hsb));
 	memset(&hpi, 0, sizeof(hpi));
 	hpi.Flags = AUTOKNOB | FREEHORIZ;
@@ -530,17 +620,28 @@ void fm_tree_layout(struct Window *win, WORD x, WORD y, WORD w, WORD h,
 	hpi.VertBody = MAXBODY;
 	hsb.LeftEdge = x;
 	hsb.TopEdge = (WORD)(y + h - HSCROLL_H);
-	hsb.Width = w;
+	hsb.Width = pw; // the corner under the vertical scroller stays blank
 	hsb.Height = HSCROLL_H;
 	hsb.Flags = GFLG_GADGHNONE;
 	hsb.Activation = GACT_RELVERIFY | GACT_IMMEDIATE | GACT_FOLLOWMOUSE;
 	hsb.GadgetType = GTYP_PROPGADGET;
 	hsb.GadgetRender = (APTR)&hknob;
 	hsb.SpecialInfo = (APTR)&hpi;
+	vsb = hsb;
+	vpi = hpi;
+	vpi.Flags = AUTOKNOB | FREEVERT;
+	vsb.LeftEdge = (WORD)(x + pw);
+	vsb.TopEdge = y;
+	vsb.Width = VSCROLL_W;
+	vsb.Height = ph;
+	vsb.GadgetRender = (APTR)&vknob;
+	vsb.SpecialInfo = (APTR)&vpi;
 	AddGadget(win, &hsb, (UWORD)~0);
+	AddGadget(win, &vsb, (UWORD)~0);
 	RefreshGList(&hsb, win, 0, 1);
+	RefreshGList(&vsb, win, 0, 1);
 	hsb_added = 1;
-	hsb_held = 0;
+	hsb_held = vsb_held = 0;
 	fw = font_w;
 	rh = row_h;
 	th = text_h < row_h ? text_h : row_h;
@@ -715,7 +816,14 @@ static int label_of(UWORD n, char *line) { // line: 80 bytes
 		line[len++] = *s;
 	if (nodes[n].flags & TN_VOLUME)
 		line[len++] = ':';
-	if (nodes[n].dev[0]) {
+	if (nodes[n].flags & TN_NODISK) { // "DF1: (No disk)"
+		line[len++] = ' ';
+		line[len++] = '(';
+		for (d = fm_disk_state_text(fm_tree_node_disk(n));
+		     *d && len < 76; d++)
+			line[len++] = *d;
+		line[len++] = ')';
+	} else if (nodes[n].dev[0]) {
 		line[len++] = ' ';
 		line[len++] = '(';
 		for (d = nodes[n].dev; *d && len < 76; d++)
@@ -812,7 +920,7 @@ static void row_paint(int row, UWORD n, int unbox) {
 	if (unbox)
 		hover_box(row, 0);
 	draw_row(row, n);
-	if (n == hover)
+	if (n == hover || n == mark)
 		hover_box(row, 1);
 }
 
@@ -847,6 +955,20 @@ static void update_hscroll(void) {
 			   MAXBODY);
 }
 
+static void update_vscroll(void) {
+	int fit = rows_fit();
+	UWORD body = MAXBODY, pot = 0;
+	if (!hsb_added || !twin || vsb_held) // not under the user's drag
+		return;
+	if (fit > 0 && nvisible > fit) {
+		body = (UWORD)(((ULONG)fit * MAXBODY) / (ULONG)nvisible);
+		pot = (UWORD)(((ULONG)top_row * MAXPOT) / (ULONG)(nvisible - fit));
+	}
+	if (vpi.VertBody != body || vpi.VertPot != pot)
+		ModifyProp(&vsb, twin, 0, AUTOKNOB | FREEVERT, 0, pot, MAXBODY,
+			   body);
+}
+
 void fm_tree_draw(void) {
 	int fit = rows_fit(), i;
 
@@ -855,7 +977,14 @@ void fm_tree_draw(void) {
 	flatten();
 	measure();
 	update_hscroll();
-	scroll_to_selected();
+	// Follow the selection when it moves; otherwise the view stays where
+	// the scroller put it.
+	if (selected != shown_sel) {
+		scroll_to_selected();
+		shown_sel = selected;
+	}
+	clamp_top();
+	update_vscroll();
 	for (i = 0; i < fit && top_row + i < nvisible; i++)
 		row_paint(i, visible[top_row + i], 0);
 	if (i < fit) { // clear below the last row
@@ -868,7 +997,7 @@ void fm_tree_draw(void) {
 // ---- input ------------------------------------------------------------------
 
 static void expand(UWORD n) {
-	if (n == 0 || (nodes[n].flags & TN_EXPANDED))
+	if (n == 0 || (nodes[n].flags & (TN_EXPANDED | TN_NODISK)))
 		return;
 	last_err = 0;
 	if (!(nodes[n].flags & TN_LOADED) || (nodes[n].flags & TN_ERROR))
@@ -911,7 +1040,7 @@ UWORD fm_tree_hit(WORD x, WORD y) {
 		return (UWORD)NONE;
 	n = visible[row];
 	col = fw > 0 ? fm_divw(x - px, fw) + hcol : 0;
-	if (n == 0 || col == nodes[n].depth)
+	if (n == 0 || col == nodes[n].depth || (nodes[n].flags & TN_NODISK))
 		return (UWORD)NONE;
 	return n;
 }
@@ -936,6 +1065,23 @@ void fm_tree_hover(UWORD node) {
 	}
 	if (new_row >= (int)top_row && new_row < (int)top_row + rows_fit())
 		row_paint(new_row - top_row, node, 0);
+}
+
+void fm_tree_mark(UWORD node) {
+	UWORD old = mark;
+	int r;
+	if (node == old)
+		return;
+	mark = node;
+	if (!rp)
+		return;
+	flatten();
+	if (old != NONE && (r = row_of(old)) >= (int)top_row
+	    && r < (int)top_row + rows_fit())
+		row_paint(r - top_row, old, 1);
+	if (node != NONE && (r = row_of(node)) >= (int)top_row
+	    && r < (int)top_row + rows_fit())
+		row_paint(r - top_row, node, 0);
 }
 
 static int drag_scroll_tick; // events since the last auto-scroll step
@@ -990,11 +1136,19 @@ int fm_tree_click(WORD x, WORD y) {
 		return 0;
 	n = visible[row];
 	col = fw > 0 ? fm_divw(x - px, fw) + hcol : 0;
-	if (col == nodes[n].depth) { // the +/- column
+	if (col == nodes[n].depth && n != 0) { // the expander column
+		// Expands or collapses only: the pane is not listed again -
+		// unless the selection was inside a branch that closed.
+		int hid = (nodes[n].flags & TN_EXPANDED) && selected != n
+			  && is_ancestor(n, selected);
 		toggle(n);
-		return select_node(n) | 1; // redraw either way
+		if (hid) {
+			selected = n;
+			return FM_TREE_NAV;
+		}
+		return FM_TREE_REDRAW;
 	}
-	return select_node(n);
+	return select_node(n) ? FM_TREE_NAV : 0;
 }
 
 #define RAW_RETURN 0x44
@@ -1008,28 +1162,34 @@ int fm_tree_key(UWORD code) {
 
 	flatten();
 	r = row_of(selected);
+	// Moving the selection lists the pane (FM_TREE_NAV); expanding or
+	// collapsing the selected node only redraws the tree.
 	switch (code) {
 	case RAW_UP:
-		return r > 0 ? select_node(visible[r - 1]) : 0;
+		return r > 0 && select_node(visible[r - 1]) ? FM_TREE_NAV : 0;
 	case RAW_DOWN:
-		return r + 1 < nvisible ? select_node(visible[r + 1]) : 0;
+		return r + 1 < nvisible && select_node(visible[r + 1])
+			       ? FM_TREE_NAV : 0;
 	case RAW_RIGHT:
-		if (!(nodes[selected].flags & TN_EXPANDED)) {
+		if (!(nodes[selected].flags & (TN_EXPANDED | TN_NODISK))) {
 			expand(selected);
-			return 1;
+			return FM_TREE_REDRAW;
 		}
 		if (nodes[selected].child != NONE)
-			return select_node(nodes[selected].child);
+			return select_node(nodes[selected].child) ? FM_TREE_NAV : 0;
 		return 0;
 	case RAW_LEFT:
 		if ((nodes[selected].flags & TN_EXPANDED) && selected != 0) {
 			collapse(selected);
-			return 1;
+			return FM_TREE_REDRAW;
 		}
-		return selected != 0 ? select_node(nodes[selected].parent) : 0;
+		return selected != 0 && select_node(nodes[selected].parent)
+			       ? FM_TREE_NAV : 0;
 	case RAW_RETURN:
+		if (selected == 0)
+			return 0;
 		toggle(selected);
-		return 1;
+		return FM_TREE_REDRAW;
 	}
 	return 0;
 }
@@ -1038,6 +1198,22 @@ int fm_tree_gadget(ULONG cls, APTR address) {
 	WORD c;
 	if (!hsb_added)
 		return 0;
+	if ((cls == IDCMP_GADGETDOWN || cls == IDCMP_GADGETUP)
+	    && address == (APTR)&vsb)
+		vsb_held = cls == IDCMP_GADGETDOWN;
+	if (address == (APTR)&vsb || (cls == IDCMP_MOUSEMOVE && vsb_held)) {
+		int fit = rows_fit();
+		UWORD t = 0;
+		flatten();
+		if (fit > 0 && nvisible > fit)
+			t = (UWORD)(((ULONG)vpi.VertPot * (ULONG)(nvisible - fit)
+				     + MAXPOT / 2) / MAXPOT);
+		if (t != top_row) {
+			top_row = t;
+			fm_tree_draw();
+		}
+		return 1;
+	}
 	if (cls == IDCMP_GADGETDOWN || cls == IDCMP_GADGETUP) {
 		if (address != (APTR)&hsb)
 			return 0;
@@ -1055,8 +1231,10 @@ int fm_tree_gadget(ULONG cls, APTR address) {
 }
 
 void fm_tree_detach(void) {
-	if (hsb_added && twin)
+	if (hsb_added && twin) {
 		RemoveGadget(twin, &hsb);
+		RemoveGadget(twin, &vsb);
+	}
 	hsb_added = 0;
 	twin = 0;
 }

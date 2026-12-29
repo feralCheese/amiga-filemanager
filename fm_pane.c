@@ -29,7 +29,7 @@
 #define DETAIL_MIN 48   // Details: narrower panes scroll sideways
 #define ICON_COLS_CH 11 // icon cell width in characters
 #define ICON_H 14       // drawn icon height in pixels
-#define MAX_VOLUMES 12
+#define MAX_VOLUMES 16
 
 #define PEN_BG 0
 #define PEN_TEXT 1
@@ -74,6 +74,9 @@ struct pentry {
 // Bit 6, Large Icons: a "<name>.info" for this entry was in the listing.
 #define PF_HASICON 0x40
 #define PF_KEEP (PF_ARCHIVE | PF_DRIVE | PF_HASICON)
+// The same bit at the computer root (no .info entries there): a drive
+// without a usable disk, "DF1: (No disk)" - no icon file to load, no drop.
+#define PF_NODISK PF_HASICON
 static int info_known; // Large Icons: PF_HASICON marks are complete
 #define DIRPOOL_SIZE 2048
 
@@ -257,11 +260,12 @@ static void close_dir(void) {
 	loading = 0;
 }
 
-// The computer root lists the mounted volumes (no streaming needed).
+// The computer root lists the drives as the tree does (no streaming
+// needed): mounted volumes "Work:", and drives without a usable disk as
+// "DF1: (No disk)" (change tree-improvements).
 static void list_volumes(void) {
-	static char vname[MAX_VOLUMES][FM_MAX_NAME];
-	static char vdev[MAX_VOLUMES][FM_MAX_DEV];
-	int n = fm_provider_roots(vname, vdev, MAX_VOLUMES), i;
+	static struct fm_root r[MAX_VOLUMES];
+	int n = fm_provider_computer(r, MAX_VOLUMES), i;
 	struct fm_entry e;
 
 	memset(&e, 0, sizeof(e));
@@ -269,17 +273,28 @@ static void list_volumes(void) {
 	e.type = FM_TYPE_DIR;
 	for (i = 0; i < n; i++) {
 		int l = 0;
-		while (vname[i][l] && l < FM_MAX_NAME - 2) {
-			e.name[l] = (UBYTE)vname[i][l];
+		const char *s;
+		while (r[i].name[l] && l < FM_MAX_NAME - 2) {
+			e.name[l] = (UBYTE)r[i].name[l];
 			l++;
 		}
 		e.name[l++] = ':';
+		if (r[i].state != FM_DISK_OK) {
+			s = fm_disk_state_text(r[i].state);
+			if (l < FM_MAX_NAME - 3) {
+				e.name[l++] = ' ';
+				e.name[l++] = '(';
+			}
+			while (*s && l < FM_MAX_NAME - 2)
+				e.name[l++] = (UBYTE)*s++;
+			e.name[l++] = ')';
+		}
 		e.name[l] = 0;
 		store(count, &e);
 		if (count >= cache_base && count - cache_base < cap)
 			cache[count - cache_base].flags |= (UBYTE)(
-				(fm_provider_drive_kind(vdev[i]) + 1)
-				<< PF_DRIVE_SHIFT);
+				((r[i].kind + 1) << PF_DRIVE_SHIFT)
+				| (r[i].state != FM_DISK_OK ? PF_NODISK : 0));
 		count++;
 	}
 }
@@ -1042,11 +1057,22 @@ static void select_wanted(void) {
 	want_sel[0] = 0;
 }
 
+static int open_empty; // open_listing: show p without opening it
+
 void fm_pane_open(const char *p) {
 	relisting = 0;
 	fm_icons_flush(); // another drawer (or view): its own icons
 	info_known = 0;
 	open_listing(p, 0);
+}
+
+void fm_pane_open_empty(const char *p) {
+	relisting = 0;
+	fm_icons_flush();
+	info_known = 0;
+	open_empty = 1;
+	open_listing(p, 0);
+	open_empty = 0;
 }
 
 int fm_pane_relist(void) {
@@ -1125,6 +1151,8 @@ static void open_listing(const char *p, int keep) {
 	if (!path[0]) {
 		list_volumes();
 		apply_sort();
+	} else if (open_empty) {
+		; // a drive without a disk: nothing to list, nothing to ask
 	} else {
 		prov = fm_provider_for_path(path);
 		dir = prov ? prov->opendir(path) : 0;
@@ -1297,8 +1325,9 @@ static int icon_scan(int load) {
 		last = count;
 	for (i = first; i < last; i++) {
 		const struct pentry *p = entry_at(i);
-		if (!p || fm_icons_state(p->name) != FM_ICON_UNKNOWN)
-			continue;
+		if (!p || fm_icons_state(p->name) != FM_ICON_UNKNOWN
+		    || (!path[0] && (p->flags & PF_NODISK)))
+			continue; // (a drive without a disk keeps its drawn icon)
 		if (!load)
 			return 1;
 		fm_icons_load(win->WScreen, path, p->name, has_info(p), p->is_dir);

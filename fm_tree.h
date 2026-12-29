@@ -28,9 +28,14 @@ int fm_tree_gadget(ULONG idcmp_class, APTR address);
 void fm_tree_detach(void);
 void fm_tree_draw(void);
 
-// Input. Each returns 1 when the selection changed (the caller then
-// navigates the pane to fm_tree_selected_path()). Coordinates are window-
-// relative; keys are Amiga raw key codes.
+// Input. Each returns 0 for nothing to do, FM_TREE_NAV when the selection
+// changed (the caller redraws and navigates the pane to
+// fm_tree_selected_path()), or FM_TREE_REDRAW when only the tree changed:
+// expanding or collapsing does not list the pane again (change
+// tree-improvements). Coordinates are window-relative; keys are Amiga raw
+// key codes.
+#define FM_TREE_NAV    1
+#define FM_TREE_REDRAW 2
 int fm_tree_click(WORD x, WORD y);
 int fm_tree_key(UWORD rawkey);
 
@@ -94,6 +99,19 @@ int fm_tree_last_error(const char **path);
 
 // The computer root's label (renamable; fm_prefs keeps it). Redraw after.
 void fm_tree_set_root_name(const char *name);
+
+// Drives without a usable disk (change tree-improvements): FM_DISK_* of
+// node n, of the selected node, or of the computer-root path ("DF1:",
+// also "DF1: (No disk)" as the pane names it); FM_DISK_OK (0) for
+// everything else. Such a node has no children and is not a drop target;
+// its path must not be opened.
+int fm_tree_node_disk(UWORD n);
+int fm_tree_selected_disk(void);
+int fm_tree_path_disk(const char *path);
+
+// Box node n while its context menu, and the command chosen there, act on
+// it; FM_TREE_NO_NODE takes the box away (change tree-improvements).
+void fm_tree_mark(UWORD n);
 
 // Nodes in use / capacity (memory audit, task 7.3).
 UWORD fm_tree_nodes_used(void);

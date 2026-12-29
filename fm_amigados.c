@@ -521,6 +521,11 @@ static int fm_ados_roots(char name[][FM_MAX_NAME], char dev[][FM_MAX_DEV],
 	return fm_doslist_volumes(name, dev, max);
 }
 
+static int fm_ados_empty_drives(char dev[][FM_MAX_DEV], UBYTE state[],
+				int max) {
+	return fm_doslist_empty_drives(dev, state, max);
+}
+
 const struct fm_provider_ops fm_amigados_ops = {
 	.name = "amigados",
 	.attributes = FM_ATTR_SIZE | FM_ATTR_DATE | FM_ATTR_PROT
@@ -543,6 +548,7 @@ const struct fm_provider_ops fm_amigados_ops = {
 	.set_prot = fm_ados_set_prot,
 	.volinfo = fm_ados_volinfo,
 	.roots = fm_ados_roots, // mounted volumes from the DosList
+	.empty_drives = fm_ados_empty_drives,
 	.drive_kind = fm_doslist_drive_kind, // from the drive's device node
 	.canonical = fm_ados_canonical, // typed locations as volume paths
 };

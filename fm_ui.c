@@ -562,6 +562,9 @@ static void sync_menus(void) {
 
 static const char *last_cmd = "-";
 static char cur_path[FM_MAX_PATH]; // current directory ("" = computer root)
+// FM_DISK_* when cur_path is a drive without a usable disk ("DF1:"): shown
+// empty, never opened (change tree-improvements).
+static int cur_disk;
 
 // Layout (window-relative), recomputed on open and resize.
 static WORD tree_x, tree_y, tree_w, tree_h, pane_x, pane_w, div_x, status_y;
@@ -627,8 +630,12 @@ static void draw_status(void) {
 	} else {
 	n = (fm_bat(line, max), fm_bs(cur_path[0] ? cur_path : fm_prefs_computer_name()));
 	n = fm_bs("  ");
+	if (cur_disk) { // "DF1:  No disk"
+		n = fm_bs(fm_disk_state_text(cur_disk));
+	} else {
 	n = fm_bn((LONG)fm_pane_count());
 	n = fm_bs(fm_pane_loading() ? " items..." : " items");
+	}
 	}
 	if (fm_pane_sort_skipped()) // too large to hold, shown in disk order
 		n = fm_bs(" (unsorted)");
@@ -812,16 +819,24 @@ static void navigate(void) {
 	fm_find_stop(); // leaving the results ends any search
 
 	state.has_dir = (UBYTE)fm_tree_selected_path(cur_path);
+	cur_disk = fm_tree_selected_disk();
+	if (cur_disk)
+		state.has_dir = 0; // nothing to paste into, nothing to create
 	state.selected = 0; // a new directory starts with nothing selected
 	if (!nav_from_hist) // Back/Forward move in the history instead
 		fm_hist_push(cur_path);
 	recall_view();      // its own view and sort, if it has one
 	sync_menus();
-	p = cur_path[0] ? fm_provider_for_path(cur_path) : 0;
+	p = cur_path[0] && !cur_disk ? fm_provider_for_path(cur_path) : 0;
 	have_free = p && p->volinfo
 		    && p->volinfo(cur_path, &free_kb, &(ULONG){ 0 }) == 0;
-	fm_pane_open(cur_path); // streams in from the event loop
-	fm_notify_watch(cur_path); // other programs' changes (2.0+)
+	if (cur_disk) {
+		fm_pane_open_empty(cur_path);
+		fm_notify_watch("");
+	} else {
+		fm_pane_open(cur_path); // streams in from the event loop
+		fm_notify_watch(cur_path); // other programs' changes (2.0+)
+	}
 	tb_update();
 	draw_status();
 	busy(0); // the listing keeps it while it streams in
@@ -867,16 +882,23 @@ static void drain_main_input(void) {
 static void after_op(void) {
 	if (fm_tree_refresh()) // current directory vanished: tree moved up
 		fm_tree_selected_path(cur_path);
+	cur_disk = fm_tree_selected_disk();
 	fm_tree_draw();
 	{
-		const struct fm_provider_ops *p = fm_provider_for_path(cur_path);
+		const struct fm_provider_ops *p =
+			cur_disk ? 0 : fm_provider_for_path(cur_path);
 		have_free = p && p->volinfo
 			    && p->volinfo(cur_path, &free_kb, &(ULONG){ 0 }) == 0;
 	}
-	state.has_dir = (UBYTE)(cur_path[0] != 0);
+	state.has_dir = (UBYTE)(cur_path[0] != 0 && !cur_disk);
 	state.selected = 0;
-	fm_pane_open(cur_path); // selection is gone with the old listing
-	fm_notify_watch(cur_path); // the drawer may have moved up
+	if (cur_disk) {
+		fm_pane_open_empty(cur_path);
+		fm_notify_watch("");
+	} else {
+		fm_pane_open(cur_path); // selection is gone with the old listing
+		fm_notify_watch(cur_path); // the drawer may have moved up
+	}
 	fm_notify_drop(); // our own changes: just re-listed
 	sync_menus();
 	draw_status();
@@ -897,7 +919,7 @@ static void auto_refresh(void) {
 	int gone;
 
 	refresh_pending = 0;
-	if (!cur_path[0] || fm_pane_in_results())
+	if (!cur_path[0] || cur_disk || fm_pane_in_results())
 		return;
 	p = fm_provider_for_path(cur_path);
 	old = fm_sys_quiet(); // a missing drawer must not ask for a disk
@@ -2015,6 +2037,8 @@ static void volume_check(void) {
 	r = fm_tree_refresh_volumes(added, removed);
 	if (!r)
 		return;
+	if (cur_disk && !(r & 2)) // "No disk" -> "Not a DOS disk"
+		cur_disk = fm_tree_selected_disk();
 	if (removed[0])
 		(fm_bat(op_msg, sizeof(op_msg)), fm_bs("Disk removed: "),
 		 fm_bs(removed), fm_bs(":"));
@@ -2113,7 +2137,8 @@ static int drag_resolve(const struct dkey *k, WORD mx, WORD my, char *dest,
 		const struct fm_provider_ops *dp;
 		int l, kind;
 		if (k->id < 0 || fm_pane_is_selected((ULONG)k->id)
-		    || fm_pane_item_path((ULONG)k->id, dest)) {
+		    || fm_pane_item_path((ULONG)k->id, dest)
+		    || fm_tree_path_disk(dest)) { // a drive without a disk
 			dest[0] = 0;
 			return DT_NONE;
 		}
@@ -2337,7 +2362,9 @@ static void receive_drop(WORD x, WORD y, UWORD count, const char *paths,
 		   && fm_pane_item_path((ULONG)it, dest) == 0) {
 		p = fm_provider_for_path(dest);
 		l = (int)strlen(dest);
-		if (p && !p->stat(dest, &e) && e.is_dir)
+		if (fm_tree_path_disk(dest))
+			dest[0] = 0; // a drive without a disk: no target
+		else if (p && !p->stat(dest, &e) && e.is_dir)
 			; // a drawer: into it
 		else if (fm_provider_browsable(dest) && l < FM_MAX_PATH - 1) {
 			dest[l] = '/'; // an archive: into it
@@ -2939,6 +2966,8 @@ static void file_type(const char *path, const struct fm_entry *e, int native,
 	(void)native;
 }
 
+static void props_drive(const char *path, UWORD node);
+
 static void props_volume(const char *path) {
 	static char name[FM_MAX_NAME], vname[12][FM_MAX_NAME], line[48];
 	static char vdev[12][FM_MAX_DEV];
@@ -3264,6 +3293,10 @@ static void cmd_props(void) {
 		    || fm_pane_item_path(idx - 1, path))
 			return;
 		l = (int)strlen(path);
+		if (fm_tree_path_disk(path)) { // "DF1: (No disk)"
+			props_drive(path, FM_TREE_NO_NODE);
+			goto done;
+		}
 		if (l > 0 && path[l - 1] == ':') {
 			props_volume(path); // a volume in the Computer view
 			goto done;
@@ -3275,6 +3308,8 @@ static void cmd_props(void) {
 			props_file(path, &e);
 	} else if (!cur_path[0]) { // nothing selected at the root: the computer
 		props_computer();
+	} else if (cur_disk) { // a drive without a disk
+		props_drive(cur_path, FM_TREE_NO_NODE);
 	} else { // nothing selected: the shown location
 		const struct fm_provider_ops *p;
 		memcpy(path, cur_path, FM_MAX_PATH);
@@ -3299,21 +3334,59 @@ done:
 
 // Right button over the tree: Rename (the computer root only) and Properties
 // for the node under the pointer. Like Explorer, this does not navigate: the
-// commands act on that node, not on the pane's selection.
+// commands act on that node, not on the pane's selection - which is why the
+// node is boxed while its menu, and the command chosen there with its
+// dialogs, run (change tree-improvements).
 static int tree_cmd; // dispatching a tree-menu command (tsrc/tdir set)
+static int tree_menu_on(UWORD node, WORD mx, WORD my);
 
 static int tree_menu(WORD mx, WORD my) {
+	UWORD node = fm_tree_node_at(mx, my);
+	int quit;
+
+	if (node == FM_TREE_NO_NODE)
+		return 0;
+	fm_tree_mark(node);
+	quit = tree_menu_on(node, mx, my);
+	fm_tree_mark(FM_TREE_NO_NODE);
+	return quit;
+}
+
+// A drive without a usable disk: what it is and why it shows no contents.
+static void props_drive(const char *path, UWORD node) {
+	static char dev[FM_MAX_NAME], name[FM_MAX_NAME + 1];
+	int i, kind;
+	for (i = 0; path[i] && path[i] != ':' && i < FM_MAX_NAME - 1; i++)
+		dev[i] = name[i] = path[i]; // "DF1: (No disk)" -> "DF1"
+	dev[i] = 0;
+	name[i++] = ':';
+	name[i] = 0;
+	kind = fm_provider_drive_kind(dev);
+	if (!fm_card_open(win, "Properties", 4))
+		return;
+	fm_card_line(0, "Drive:", name);
+	fm_card_line(1, "Type:", kind == FM_DRIVE_FLOPPY ? "Floppy drive"
+				 : kind == FM_DRIVE_CD     ? "CD/DVD drive"
+				 : kind == FM_DRIVE_NET    ? "Network drive"
+							   : "Drive");
+	fm_card_line(2, "Status:", fm_disk_state_text(
+				   node != FM_TREE_NO_NODE ? fm_tree_node_disk(node)
+							   : fm_tree_path_disk(path)));
+	busy(0);
+	fm_card_wait();
+	fm_card_close();
+}
+
+static int tree_menu_on(UWORD node, WORD mx, WORD my) {
 	static UBYTE tc[20];
 	static const char *labels[20];
 	static char path[FM_MAX_PATH];
 	UBYTE enabled[20];
 	struct fm_entry e;
 	const struct fm_provider_ops *p;
-	UWORD node = fm_tree_node_at(mx, my);
 	int i, n = 0, pick, l, kind, native, quit = 0;
+	int nodisk = fm_tree_node_disk(node);
 
-	if (node == FM_TREE_NO_NODE)
-		return 0;
 	fm_tree_node_path(node, path);
 	l = (int)strlen(path);
 	// 0 the computer, 1 a volume, 2 a drawer, 3 an archive ("X.zip/")
@@ -3324,6 +3397,8 @@ static int tree_menu(WORD mx, WORD my) {
 	if (kind == 0) {
 		ADD(FM_CMD_RENAME);
 		ADD(FM_CMD_NONE);
+	} else if (nodisk) {
+		; // a drive without a disk: only what it is
 	} else {
 		ADD(FM_CMD_OPEN);
 		ADD(FM_CMD_NONE);
@@ -3380,6 +3455,8 @@ static int tree_menu(WORD mx, WORD my) {
 		memset(&e, 0, sizeof(e));
 		if (!l) {
 			props_computer();
+		} else if (nodisk) {
+			props_drive(path, node);
 		} else if (kind == 1) {
 			props_volume(path);
 		} else {
@@ -3719,10 +3796,19 @@ static int handle_rawkey(UWORD code, UWORD qual) {
 	if (pane_focus) {
 		if (fm_pane_key(code, qual))
 			selection_changed();
-	} else if ((busy(1), fm_tree_key(code))) { // keys drive the tree
-		fm_tree_draw();
-		navigate();
-		return 0;
+	} else {
+		int t; // keys drive the tree
+		busy(1);
+		t = fm_tree_key(code);
+		if (t) {
+			fm_tree_draw();
+			if (t & FM_TREE_NAV)
+				navigate();
+			else // expanded or collapsed: the pane stays
+				busy(0), draw_status();
+			return 0;
+		}
+		busy(0);
 	}
 	if (code == RAWKEY_DEL)
 		return dispatch(FM_CMD_DELETE);
@@ -4055,9 +4141,17 @@ int fm_ui_run(void) {
 						draw_status();
 					}
 					busy(1); // expanding may read a disk
-					if (fm_tree_click(mx, my)) {
-						fm_tree_draw();
-						navigate();
+					{
+						int t = fm_tree_click(mx, my);
+						if (t)
+							fm_tree_draw();
+						if (t & FM_TREE_NAV)
+							navigate();
+						else { // the pane stays as it is
+							busy(0);
+							if (t)
+								draw_status();
+						}
 					}
 				}
 				break;

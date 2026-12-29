@@ -173,6 +173,11 @@ struct fm_provider_ops {
 	// its name; no disk is read (change drive-icons).
 	int (*drive_kind)(const char *dev);
 
+	// Optional (may be NULL): drives with no usable disk (change
+	// tree-improvements): dev[i] ("DF1"), state[i] FM_DISK_* (never
+	// FM_DISK_OK). Reads no disk and mounts nothing. Returns the count.
+	int (*empty_drives)(char dev[][FM_MAX_DEV], UBYTE state[], int max);
+
 	// Optional (may be NULL): in, a full location as typed ("SYS:Prefs",
 	// "DF0:", "Work:a.lha/sub"), as the path the browser uses (volume
 	// name, "Workbench:Prefs"): drive and assign names become the volume
@@ -186,6 +191,22 @@ struct fm_provider_ops {
 // FM_DRIVE_HD.
 enum fm_drive_kind {
 	FM_DRIVE_HD, FM_DRIVE_FLOPPY, FM_DRIVE_RAM, FM_DRIVE_CD, FM_DRIVE_NET
+};
+
+// A drive's disk (change tree-improvements): OK is a mounted volume; the
+// others are drives shown by their own name with this status.
+enum fm_disk_state {
+	FM_DISK_OK, FM_DISK_NONE, FM_DISK_NOTDOS, FM_DISK_BAD, FM_DISK_BUSY
+};
+// "No disk", "Not a DOS disk", "Unreadable disk", "Reading disk"; "" for OK.
+const char *fm_disk_state_text(int state);
+
+// One child of the computer root (fm_provider_computer).
+struct fm_root {
+	char name[FM_MAX_NAME]; // the volume, or the drive ("DF1") without a disk
+	char dev[FM_MAX_DEV];   // the drive serving it, "" if none is known
+	UBYTE kind;             // FM_DRIVE_*
+	UBYTE state;            // FM_DISK_*
 };
 
 // --- Registry: locations are routed to providers by their claims() score;
@@ -217,6 +238,13 @@ int fm_provider_canonical(const char *in, char *out);
 // count (at most max).
 int fm_provider_roots(char name[][FM_MAX_NAME], char dev[][FM_MAX_DEV],
 		      int max);
+
+// The computer root's children in the order the tree and the pane show
+// them: mounted volumes and drives without a usable disk, by kind - RAM
+// disk, floppies, hard disks (and unknown drives), CD/DVD, network/host -
+// then by drive name with numbers by value (DH2 before DH10); volumes no
+// drive is known for come last in their kind, by name. Returns the count.
+int fm_provider_computer(struct fm_root out[], int max);
 
 // The k-th registered provider (k = 0, 1, ...) that creates archives
 // (archive_ext set), or NULL past the last: the UI offers one create
