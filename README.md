@@ -16,6 +16,12 @@ It is written in C for the Amiga's own libraries, without a C library, and
 draws its own interface so that it looks and works the same on Kickstart
 1.3 and 3.x.
 
+![File Manager on Workbench 3.2: the tree with the system volume expanded,
+its contents as icons, and the context menu of the Tools drawer](docs/screenshot-wb32.png)
+
+*Workbench 3.2 on an A500 with a 68030 accelerator (emulated): the right
+mouse button on a drawer in the tree opens its context menu.*
+
 ## Features
 
 - **Tree and pane:** the computer at the root of the tree, with every
