@@ -22,6 +22,12 @@ its contents as icons, and the context menu of the Tools drawer](docs/screenshot
 *Workbench 3.2 on an A500 with a 68030 accelerator (emulated): the right
 mouse button on a drawer in the tree opens its context menu.*
 
+![File Manager on a stock Amiga 500 with Kickstart 1.3: the Workbench 1.3
+disk expanded in the tree and the context menu of its System drawer](docs/screenshot-ks13.png)
+
+*The same program on a stock Amiga 500 (68000, Kickstart 1.3, 512K,
+emulated), with the Workbench 1.3 disk in DF1.*
+
 ## Features
 
 - **Tree and pane:** the computer at the root of the tree, with every
