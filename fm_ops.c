@@ -12,6 +12,8 @@ static UBYTE *copy_buf;              // FM_OPS_BUFSIZE, from FM_POOL_SCRATCH
 static char src_buf[FM_MAX_PATH];    // current source path during a walk
 static char dst_buf[FM_MAX_PATH];    // current destination path
 static char failed_item[FM_MAX_PATH];
+static char tmp_buf[FM_MAX_PATH];    // a replace's temporary name
+static char rep_buf[FM_MAX_PATH];    // the name it replaces
 
 int fm_ops_init(void) {
 	if (!copy_buf)
@@ -127,18 +129,98 @@ void fm_prot_string(ULONG prot, char *out) {
 	out[8] = 0;
 }
 
+// ---- name clashes (change replace-existing) -------------------------------------
+
+static int skip(struct fm_progress *pr, int why) {
+	if (pr) {
+		pr->skipped++;
+		pr->skip_err = why;
+	}
+	return FM_SKIPPED;
+}
+
+// dst_buf is taken by old (a file or drawer) and src (se) wants it: 0 to
+// go ahead and replace a file, FM_SKIPPED, or FM_ERR_*. Without a clash
+// hook, FM_ERR_EXISTS as before.
+static int clash(struct fm_progress *pr, const struct fm_entry *se,
+		 const struct fm_entry *old) {
+	const struct fm_provider_ops *pd = prov(dst_buf);
+	int a;
+	if (!pr || !pr->clash || fm_path_same(src_buf, dst_buf))
+		return fail_at(dst_buf, FM_ERR_EXISTS);
+	if (se->is_dir || old->is_dir || !(pd->attributes & FM_ATTR_NATIVE))
+		return skip(pr, FM_ERR_EXISTS); // file vs drawer; in an archive
+	if (!(old->prot & FM_PROT_DELETE))
+		return skip(pr, FM_ERR_PROT);   // the old one may not go
+	a = pr->clash(pr, dst_buf, se, old);
+	if (a == FM_CLASH_CANCEL)
+		return fail_at(src_buf, FM_ERR_CANCEL);
+	return a == FM_CLASH_REPLACE ? 0 : skip(pr, FM_ERR_EXISTS);
+}
+
+// A free name beside dst_buf, into tmp_buf.
+static int temp_name(const struct fm_provider_ops *p) {
+	struct fm_entry e;
+	int l = (int)strlen(dst_buf), cut, i;
+	for (cut = l; cut > 0 && dst_buf[cut - 1] != '/' && dst_buf[cut - 1] != ':';
+	     cut--)
+		;
+	if (cut + 17 > FM_MAX_PATH)
+		return FM_ERR_NOMEM;
+	memcpy(tmp_buf, dst_buf, (unsigned long)cut);
+	memcpy(tmp_buf + cut, "FileManager.tmp0", 17);
+	for (i = 0; i < 10; i++) {
+		tmp_buf[cut + 15] = (char)('0' + i);
+		if (p->stat(tmp_buf, &e) != 0)
+			return 0;
+	}
+	return FM_ERR_EXISTS;
+}
+
 // ---- copy -----------------------------------------------------------------
 
-// Copy the single file src_buf -> dst_buf. On any failure or cancel the
-// partial destination is removed.
+static int copy_data(const struct fm_entry *se, struct fm_progress *pr);
+
+// Replace the file dst_buf with a copy of src_buf: the copy goes to a
+// temporary name, then the old file is deleted and the copy renamed.
+static int replace_file(const struct fm_entry *se, struct fm_progress *pr) {
+	const struct fm_provider_ops *pd = prov(dst_buf);
+	int err = temp_name(pd);
+	if (err)
+		return fail_at(dst_buf, err);
+	copy_str(rep_buf, dst_buf);
+	copy_str(dst_buf, tmp_buf);
+	err = copy_data(se, pr); // (removes a partial copy itself)
+	copy_str(dst_buf, rep_buf);
+	if (err)
+		return err;
+	err = pd->unlink(dst_buf, 0);
+	if (err) {
+		pd->unlink(tmp_buf, 1);
+		return fail_at(dst_buf, err);
+	}
+	err = pd->rename(tmp_buf, dst_buf);
+	return err ? fail_at(tmp_buf, err) : 0; // (the copy stays, renamed)
+}
+
+// Copy the single file src_buf -> dst_buf, asking about a clash.
 static int copy_file(const struct fm_entry *se, struct fm_progress *pr) {
-	const struct fm_provider_ops *ps = prov(src_buf), *pd = prov(dst_buf);
 	struct fm_entry de;
+	int err;
+	if (prov(dst_buf)->stat(dst_buf, &de) == 0) {
+		err = clash(pr, se, &de);
+		return err ? err : replace_file(se, pr);
+	}
+	return copy_data(se, pr);
+}
+
+// Copy the file's data src_buf -> dst_buf (a new name). On any failure or
+// cancel the partial destination is removed.
+static int copy_data(const struct fm_entry *se, struct fm_progress *pr) {
+	const struct fm_provider_ops *ps = prov(src_buf), *pd = prov(dst_buf);
 	struct fm_file *in, *out;
 	int err = 0;
 
-	if (pd->stat(dst_buf, &de) == 0)
-		return fail_at(dst_buf, FM_ERR_EXISTS);
 	if (pr) {
 		pr->item = src_buf;
 		pr->bytes_done = 0;
@@ -202,7 +284,7 @@ static int copy_tree(struct fm_progress *pr) {
 	const struct fm_provider_ops *ps = prov(src_buf), *pd = prov(dst_buf);
 	struct fm_entry se, e;
 	struct fm_file *d;
-	int err;
+	int err, merged = 0;
 	LONG r;
 
 	err = ps->stat(src_buf, &se);
@@ -211,9 +293,17 @@ static int copy_tree(struct fm_progress *pr) {
 	if (!se.is_dir)
 		return copy_file(&se, pr);
 
-	err = pd->mkdir(dst_buf);
-	if (err)
-		return fail_at(dst_buf, err);
+	if (pd->stat(dst_buf, &e) == 0) { // the name is taken
+		if (!pr || !pr->clash || fm_path_same(src_buf, dst_buf))
+			return fail_at(dst_buf, FM_ERR_EXISTS);
+		if (!e.is_dir)
+			return skip(pr, FM_ERR_EXISTS); // a file has that name
+		merged = 1; // a drawer: the contents go into it
+	} else {
+		err = pd->mkdir(dst_buf);
+		if (err)
+			return fail_at(dst_buf, err);
+	}
 	d = ps->opendir(src_buf);
 	if (!d)
 		return fail_at(src_buf, ps->error());
@@ -231,6 +321,8 @@ static int copy_tree(struct fm_progress *pr) {
 		err = copy_tree(pr);
 		pop(src_buf, sl);
 		pop(dst_buf, dl);
+		if (err == FM_SKIPPED)
+			err = 0; // counted; the rest goes on
 		if (err)
 			break;
 	}
@@ -239,9 +331,11 @@ static int copy_tree(struct fm_progress *pr) {
 		err = fail_at(src_buf, (int)r);
 	if (err)
 		return err;
-	err = pd->set_prot(dst_buf, ~0UL, se.prot, ~se.prot);
-	if (err)
-		return fail_at(dst_buf, err);
+	if (!merged) { // (a drawer merged into keeps its own bits)
+		err = pd->set_prot(dst_buf, ~0UL, se.prot, ~se.prot);
+		if (err)
+			return fail_at(dst_buf, err);
+	}
 	if (pr)
 		pr->items_done++;
 	return 0;
@@ -489,44 +583,138 @@ int fm_op_test(const char *path, ULONG *files, struct fm_progress *pr) {
 
 // ---- move / rename / mkdir --------------------------------------------------
 
-int fm_op_move(const char *src, const char *dst, struct fm_progress *pr) {
-	const struct fm_provider_ops *ps = prov(src), *pd = prov(dst);
-	struct fm_entry e;
+// Remove the original after its copy: the copy counted every item already,
+// so this is part of the same items, not more of them.
+static int remove_source(struct fm_progress *pr) {
 	int err;
-
-	failed_item[0] = 0;
-	if (!ps || !pd)
-		return fail_at(src, FM_ERR_NOTSUP);
-	err = ps->stat(src, &e);
-	if (err)
-		return fail_at(src, err);
-	// The source must be deletable or the move would leave two copies.
-	if (!(e.prot & FM_PROT_DELETE))
-		return fail_at(src, FM_ERR_PROT);
-	if (pr && !pr->op)
-		pr->op = "Move";
-	if (ps == pd) {
-		err = ps->rename(src, dst);
-		if (err != FM_ERR_XDEV) {
-			if (!err && pr) {
-				pr->item = src;
-				pr->items_done++;
-				notify(pr); // already done: cancel has nothing to undo
-			}
-			return err ? fail_at(src, err) : 0;
-		}
-	}
-	err = fm_op_copy(src, dst, pr);
-	if (err)
-		return err;
-	// The copy counted every item already: removing the originals is
-	// part of the same items, not more of them.
 	if (pr)
 		pr->no_items = 1;
-	err = fm_op_delete(src, 0, pr);
+	err = delete_tree(0, pr);
 	if (pr)
 		pr->no_items = 0;
 	return err;
+}
+
+static int move_tree(struct fm_progress *pr);
+
+// Move the entries of drawer src_buf into the existing drawer dst_buf one
+// at a time (a merge). What stays (skipped) keeps its drawer at the
+// source. The walk reopens the drawer for each entry, passing over those
+// that stayed: moving entries out during one ExNext() walk is not safe.
+static int move_merge(struct fm_progress *pr) {
+	const struct fm_provider_ops *ps = prov(src_buf);
+	ULONG kept = 0, k;
+	int err;
+
+	for (;;) {
+		struct fm_file *d = ps->opendir(src_buf);
+		struct fm_entry c, x;
+		LONG r;
+		int sl, dl;
+		if (!d)
+			return fail_at(src_buf, ps->error());
+		r = ps->readdir(d, &c);
+		for (k = 0; r > 0 && k < kept; k++)
+			r = ps->readdir(d, &c);
+		ps->closedir(d);
+		if (r < 0)
+			return fail_at(src_buf, (int)r);
+		if (r == 0)
+			break;
+		sl = push(src_buf, (const char *)c.name);
+		dl = push(dst_buf, (const char *)c.name);
+		if (sl < 0 || dl < 0) {
+			if (sl >= 0)
+				pop(src_buf, sl);
+			if (dl >= 0)
+				pop(dst_buf, dl);
+			return fail_at(src_buf, FM_ERR_NOMEM);
+		}
+		err = move_tree(pr);
+		if (err >= 0 && ps->stat(src_buf, &x) == 0)
+			kept++; // skipped, or a drawer with something skipped
+		pop(src_buf, sl);
+		pop(dst_buf, dl);
+		if (err < 0)
+			return err;
+	}
+	if (!kept) { // all of it went: the drawer goes too
+		err = ps->unlink(src_buf, 0);
+		if (err)
+			return fail_at(src_buf, err);
+	}
+	return 0;
+}
+
+// Move src_buf to dst_buf.
+static int move_tree(struct fm_progress *pr) {
+	const struct fm_provider_ops *ps = prov(src_buf), *pd = prov(dst_buf);
+	struct fm_entry se, de;
+	int err;
+
+	err = ps->stat(src_buf, &se);
+	if (err)
+		return fail_at(src_buf, err);
+	// The source must be deletable or the move would leave two copies.
+	if (!(se.prot & FM_PROT_DELETE))
+		return fail_at(src_buf, FM_ERR_PROT);
+	if (pd->stat(dst_buf, &de) != 0) { // a free name
+		if (ps == pd) {
+			err = ps->rename(src_buf, dst_buf);
+			if (err != FM_ERR_XDEV) {
+				if (!err && pr) {
+					pr->item = src_buf;
+					pr->items_done++;
+					notify(pr); // done: cancel has nothing to undo
+				}
+				return err ? fail_at(src_buf, err) : 0;
+			}
+		}
+		err = copy_tree(pr); // another volume: copy, then remove
+		return err ? err : remove_source(pr);
+	}
+	// The name is taken: merge drawers, ask about files.
+	if (se.is_dir && de.is_dir && pr && pr->clash
+	    && !fm_path_same(src_buf, dst_buf))
+		return move_merge(pr);
+	err = clash(pr, &se, &de);
+	if (err)
+		return err;
+	if (ps == pd) { // the old one aside, the new one in, the old one out
+		err = temp_name(pd);
+		if (!err)
+			err = pd->rename(dst_buf, tmp_buf);
+		if (err)
+			return fail_at(dst_buf, err);
+		err = ps->rename(src_buf, dst_buf);
+		if (!err) {
+			pd->unlink(tmp_buf, 1); // (its d bit allowed it)
+			if (pr) {
+				pr->item = src_buf;
+				pr->items_done++;
+				notify(pr);
+			}
+			return 0;
+		}
+		pd->rename(tmp_buf, dst_buf); // put the old one back
+		if (err != FM_ERR_XDEV)
+			return fail_at(src_buf, err);
+	}
+	err = replace_file(&se, pr); // another volume
+	return err ? err : remove_source(pr);
+}
+
+int fm_op_move(const char *src, const char *dst, struct fm_progress *pr) {
+	failed_item[0] = 0;
+	if (set_path(src_buf, src) || set_path(dst_buf, dst))
+		return fail_at(src, FM_ERR_NOMEM);
+	if (!prov(src_buf) || !prov(dst_buf))
+		return fail_at(src, FM_ERR_NOTSUP);
+	if (!fm_path_same(src_buf, dst_buf) && path_within(dst_buf, src_buf))
+		return fail_at(dst, FM_ERR_NOTSUP); // a drawer into itself
+	if (pr && !pr->op)
+		pr->op = "Move";
+	return move_tree(pr);
 }
 
 int fm_op_rename(const char *oldpath, const char *newpath) {

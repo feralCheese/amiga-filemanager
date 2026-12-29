@@ -422,6 +422,26 @@ static int t23_update(struct fm_progress *p) {
 	       && p->bytes_done > 0 && p->bytes_done < p->bytes_total;
 }
 
+// Name clashes (change replace-existing): the hook answers t23_answer and
+// counts its questions.
+static int t23_answer, t23_asked;
+static int t23_clash(struct fm_progress *p, const char *dst,
+		     const struct fm_entry *src, const struct fm_entry *old) {
+	(void)p;
+	(void)dst;
+	(void)src;
+	(void)old;
+	t23_asked++;
+	return t23_answer;
+}
+
+static void t23_clash_pr(struct fm_progress *pr, int answer) {
+	memset(pr, 0, sizeof(*pr));
+	pr->clash = t23_clash;
+	t23_answer = answer;
+	t23_asked = 0;
+}
+
 static void t23_line(const char *title) {
 	out("\nt23 ");
 	out(title);
@@ -545,6 +565,64 @@ void fm_selftest_task23(void) {
 	check("3-kept", count_entries("RAM:t23/m2") == 3,
 	      count_entries("RAM:t23/m2"));
 	check("source-intact", count_entries("RAM:t23/m") == 5, 0);
+
+	// Replace, skip, cancel; drawers merge (change replace-existing).
+	t23_line("replace");
+	write_pattern("RAM:t23/n", T23_SIZE, 7);
+	write_pattern("RAM:t23/o", T23_SIZE, 8);
+	t23_clash_pr(&pr, FM_CLASH_SKIP);
+	r = fm_op_copy("RAM:t23/n", "RAM:t23/o", &pr);
+	check("skip", r == FM_SKIPPED && pr.skipped == 1 && t23_asked == 1
+	      && verify_pattern("RAM:t23/o", T23_SIZE, 8), r);
+	t23_clash_pr(&pr, FM_CLASH_CANCEL);
+	r = fm_op_copy("RAM:t23/n", "RAM:t23/o", &pr);
+	check("cancel", r == FM_ERR_CANCEL
+	      && verify_pattern("RAM:t23/o", T23_SIZE, 8), r);
+	t23_clash_pr(&pr, FM_CLASH_REPLACE);
+	r = fm_op_copy("RAM:t23/n", "RAM:t23/o", &pr);
+	check("copy", r == 0 && verify_pattern("RAM:t23/o", T23_SIZE, 7)
+	      && !exists("RAM:t23/FileManager.tmp0"), r);
+	P("RAM:t23/o")->set_prot("RAM:t23/o", FM_PROT_DELETE, 0, FM_PROT_DELETE);
+	t23_clash_pr(&pr, FM_CLASH_REPLACE);
+	r = fm_op_copy("RAM:t23/m/f000", "RAM:t23/o", &pr);
+	check("d-bit-kept", r == FM_SKIPPED && t23_asked == 0
+	      && pr.skip_err == FM_ERR_PROT
+	      && verify_pattern("RAM:t23/o", T23_SIZE, 7), r);
+	P("RAM:t23/o")->set_prot("RAM:t23/o", FM_PROT_DELETE, FM_PROT_DELETE, 0);
+	write_pattern("RAM:t23/p", T23_SIZE, 9); // move onto o, same volume
+	t23_clash_pr(&pr, FM_CLASH_REPLACE);
+	r = fm_op_move("RAM:t23/p", "RAM:t23/o", &pr);
+	check("move", r == 0 && !exists("RAM:t23/p")
+	      && verify_pattern("RAM:t23/o", T23_SIZE, 9)
+	      && !exists("RAM:t23/FileManager.tmp0"), r);
+	// m holds f000-f004, m2 f000-f002 (the cancel above). Copy merges: 3 asked.
+	t23_clash_pr(&pr, FM_CLASH_REPLACE);
+	r = fm_op_copy("RAM:t23/m", "RAM:t23/m2", &pr);
+	check("merge-copy", r == 0 && t23_asked == 3
+	      && count_entries("RAM:t23/m2") == 5
+	      && count_entries("RAM:t23/m") == 5, r);
+	// Move merges m into m3 (holding f001): f001 is skipped and stays in m.
+	fm_op_mkdir("RAM:t23/m3");
+	write_pattern("RAM:t23/m3/f001", 10, 5);
+	t23_clash_pr(&pr, FM_CLASH_SKIP);
+	r = fm_op_move("RAM:t23/m", "RAM:t23/m3", &pr);
+	check("merge-move", r == 0 && t23_asked == 1 && pr.skipped == 1
+	      && count_entries("RAM:t23/m") == 1 && exists("RAM:t23/m/f001")
+	      && count_entries("RAM:t23/m3") == 5
+	      && verify_pattern("RAM:t23/m3/f001", 10, 5), r);
+	// Then all of m goes: the drawer goes too.
+	t23_clash_pr(&pr, FM_CLASH_REPLACE);
+	r = fm_op_move("RAM:t23/m", "RAM:t23/m3", &pr);
+	check("merge-all", r == 0 && !exists("RAM:t23/m")
+	      && count_entries("RAM:t23/m3") == 5, r);
+	// Another volume: replace DF0:o23 by a move from RAM:.
+	write_pattern("DF0:o23", 10, 1);
+	t23_clash_pr(&pr, FM_CLASH_REPLACE);
+	r = fm_op_move("RAM:t23/o", "DF0:o23", &pr);
+	check("xvol", r == 0 && !exists("RAM:t23/o")
+	      && verify_pattern("DF0:o23", T23_SIZE, 9)
+	      && !exists("DF0:FileManager.tmp0"), r);
+	fm_op_delete("DF0:o23", 1, 0);
 
 	r = fm_op_delete("RAM:t23", 1, 0);
 	t23_line("cleanup");

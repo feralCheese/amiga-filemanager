@@ -23,7 +23,23 @@ struct fm_progress {
 	// partially written file is removed, completed items stay (spec).
 	int (*update)(struct fm_progress *p);
 	void *user;
+	// A name clash (change replace-existing): the file at dst (old) is
+	// in the way of src. Return FM_CLASH_REPLACE, _SKIP or _CANCEL. Only
+	// asked for a file meeting a file on a volume (not in an archive)
+	// whose d bit allows it to go; a drawer meeting a drawer is merged.
+	// NULL: a clash fails the item with FM_ERR_EXISTS (no merging).
+	int (*clash)(struct fm_progress *p, const char *dst,
+		     const struct fm_entry *src, const struct fm_entry *old);
+	ULONG skipped;     // items left as they were because of a clash
+	int skip_err;      // why the last one was (FM_ERR_EXISTS, _PROT)
 };
+
+#define FM_CLASH_REPLACE 1
+#define FM_CLASH_SKIP    2
+#define FM_CLASH_CANCEL  3
+// fm_op_copy / fm_op_move: the item was skipped as a whole (counted in
+// pr->skipped). Not an error: a batch goes on.
+#define FM_SKIPPED 1
 
 // Bytes moved per read/write step; carved once from FM_POOL_SCRATCH.
 #define FM_OPS_BUFSIZE 4096
@@ -32,13 +48,18 @@ struct fm_progress {
 int fm_ops_init(void);
 
 // Copy a file or a whole directory tree to dst (the full new path, not
-// the destination directory). Protection bits are preserved. Fails with
-// FM_ERR_EXISTS rather than overwrite. pr may be NULL.
+// the destination directory). Protection bits are preserved. A name
+// already taken at the destination: see pr->clash (without it, or
+// without pr, FM_ERR_EXISTS rather than overwrite). A replaced file is
+// written under a temporary name first and swapped in only when it is
+// complete, so a failed copy leaves the old file. pr may be NULL.
 int fm_op_copy(const char *src, const char *dst, struct fm_progress *pr);
 
 // Move: rename when source and destination share a volume, otherwise copy
 // then delete the source. A source whose d bit is clear is refused up
-// front (FM_ERR_PROT) so nothing is copied.
+// front (FM_ERR_PROT) so nothing is copied. Clashes as for fm_op_copy;
+// merging moves the drawer's entries one by one, and what was skipped
+// stays at the source (so does its drawer).
 int fm_op_move(const char *src, const char *dst, struct fm_progress *pr);
 
 // Delete a file or a directory tree. Entries whose d bit is clear stop the

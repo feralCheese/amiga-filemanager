@@ -60,6 +60,16 @@ int fm_confirm(struct Window *parent, const char *line1, const char *line2,
 int fm_popup(struct Window *parent, WORD x, WORD y,
 	     const char *const items[], const UBYTE enabled[], int n);
 
+// A name clash in a copy, move, paste or drop (change replace-existing):
+// "<name> is already in <drawer>", the existing and the new file's size
+// and date, Replace (R or Return), Skip (S) or Cancel (Esc), and "Do the
+// same for the rest" (A). Returns FM_CLASH_REPLACE, _SKIP or _CANCEL;
+// *all receives the checkbox.
+struct fm_entry;
+int fm_ask_replace(struct Window *parent, const char *dst,
+		   const struct fm_entry *src, const struct fm_entry *old,
+		   int *all);
+
 // A tooltip (change ui-polish): text in a small framed box centred on
 // screen x, with its top at screen y, kept on the screen. It never takes
 // the focus and has no input. fm_tip_close(NULL) does nothing.

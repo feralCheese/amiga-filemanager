@@ -1360,6 +1360,148 @@ void fm_string_arm(struct fm_field_sel *fs) {
 	fs->state = 2;
 }
 
+// ---- Replace? (change replace-existing) -----------------------------------------
+
+#define ID_REPL_YES 32
+#define ID_REPL_SKIP 33
+#define ID_REPL_ALL 34
+#define RAW_R 0x13
+#define RAW_S 0x21
+#define RAW_ALL 0x20 // A
+#define REPL_COLS 40
+
+// "12345 bytes, 29-Dec-26 14:05" into the fm_str builder.
+static void repl_line(const char *what, const struct fm_entry *e) {
+	static const char mon[] = "JanFebMarAprMayJunJulAugSepOctNovDec";
+	char m[4];
+	fm_bs(what);
+	fm_bn((LONG)e->size);
+	fm_bs(" bytes");
+	if (e->month >= 1 && e->month <= 12) {
+		m[0] = mon[(e->month - 1) * 3];
+		m[1] = mon[(e->month - 1) * 3 + 1];
+		m[2] = mon[(e->month - 1) * 3 + 2];
+		m[3] = 0;
+		fm_bs(", ");
+		if (e->day < 10)
+			fm_bs("0");
+		fm_bn(e->day);
+		fm_bs("-");
+		fm_bs(m);
+		fm_bs("-");
+		if (e->year % 100 < 10)
+			fm_bs("0");
+		fm_bn(e->year % 100);
+		fm_bs(e->hour < 10 ? " 0" : " ");
+		fm_bn(e->hour);
+		fm_bs(e->minute < 10 ? ":0" : ":");
+		fm_bn(e->minute);
+	}
+}
+
+int fm_ask_replace(struct Window *parent, const char *dst,
+		   const struct fm_entry *src, const struct fm_entry *old,
+		   int *all) {
+	static struct button yes, skipb, cancel;
+	static struct Gadget gall;
+	static char line[2][REPL_COLS + 1], dir[FM_MAX_PATH], name[FM_MAX_NAME + 20];
+	struct NewWindow nw;
+	struct Window *w;
+	WORD x0 = 14, y0 = 14 + 4, bw, bh, yall;
+	int result = -1, a = 0, l = (int)strlen(dst), cut;
+
+	for (cut = l; cut > 0 && dst[cut - 1] != '/' && dst[cut - 1] != ':'; cut--)
+		;
+	memcpy(dir, dst, (unsigned long)cut);
+	dir[cut > 0 && dst[cut - 1] == '/' ? cut - 1 : cut] = 0;
+	(fm_bat(name, sizeof(name)), fm_bs("\""), fm_bs(dst + cut),
+	 fm_bs("\" is already in"));
+	(fm_bat(line[0], sizeof(line[0])), repl_line("Existing: ", old));
+	(fm_bat(line[1], sizeof(line[1])), repl_line("New:      ", src));
+	font_metrics();
+	bh = (WORD)(rh + 4);
+	bw = (WORD)(10 * fw);
+	yall = (WORD)(y0 + 5 * rh + 6);
+	memset(&nw, 0, sizeof(nw));
+	nw.Width = (WORD)(REPL_COLS * fw + 2 * x0);
+	nw.Height = (WORD)(yall + rh + 10 + bh + 8);
+	memset(&gall, 0, sizeof(gall));
+	gall.LeftEdge = x0;
+	gall.TopEdge = yall;
+	gall.Width = (WORD)(32 * fw);
+	gall.Height = rh;
+	gall.Flags = GFLG_GADGHNONE;
+	gall.Activation = GACT_RELVERIFY;
+	gall.GadgetType = GTYP_BOOLGADGET;
+	gall.GadgetID = ID_REPL_ALL;
+	make_button(&yes, x0, (WORD)(nw.Height - bh - 6), bw, bh, "Replace",
+		    ID_REPL_YES);
+	make_button(&skipb, (WORD)((nw.Width - bw) / 2), (WORD)(nw.Height - bh - 6),
+		    bw, bh, "Skip", ID_REPL_SKIP);
+	make_button(&cancel, (WORD)(nw.Width - bw - x0), (WORD)(nw.Height - bh - 6),
+		    bw, bh, "Cancel", ID_CANCEL);
+	gall.NextGadget = &yes.g;
+	yes.g.NextGadget = &skipb.g;
+	skipb.g.NextGadget = &cancel.g;
+	centre_on_screen(&nw);
+	nw.DetailPen = (UBYTE)-1;
+	nw.BlockPen = (UBYTE)-1;
+	nw.IDCMPFlags = IDCMP_GADGETUP | IDCMP_RAWKEY;
+	nw.Flags = WFLG_DRAGBAR | WFLG_DEPTHGADGET | WFLG_ACTIVATE
+		   | WFLG_SMART_REFRESH | WFLG_NOCAREREFRESH | WFLG_RMBTRAP;
+	nw.FirstGadget = &gall;
+	nw.Title = (UBYTE *)"Replace?";
+	nw.Type = WBENCHSCREEN;
+	w = OpenWindow(&nw);
+	fm_sys_sample(); // task 7.3: chip with the dialog open
+	if (!w)
+		return FM_CLASH_SKIP; // no memory for the question: keep the old
+	text_at(w->RPort, x0, y0, name, REPL_COLS, PEN_TEXT, PEN_BG);
+	text_at(w->RPort, x0, (WORD)(y0 + rh), dir, REPL_COLS, PEN_TEXT, PEN_BG);
+	text_at(w->RPort, x0, (WORD)(y0 + 3 * rh), line[0], REPL_COLS, PEN_TEXT,
+		PEN_BG);
+	text_at(w->RPort, x0, (WORD)(y0 + 4 * rh), line[1], REPL_COLS, PEN_TEXT,
+		PEN_BG);
+#define REPL_DRAW()                                                          \
+	text_at(w->RPort, x0, yall, a ? "[x] Do the same for the rest"       \
+				      : "[ ] Do the same for the rest",      \
+		30, PEN_TEXT, PEN_BG)
+	REPL_DRAW();
+	while (result < 0) {
+		struct IntuiMessage *m;
+		WaitPort(w->UserPort);
+		while ((m = (struct IntuiMessage *)GetMsg(w->UserPort))) {
+			ULONG cls = m->Class;
+			UWORD code = m->Code;
+			struct Gadget *g = (struct Gadget *)m->IAddress;
+			int id = -1;
+			ReplyMsg((struct Message *)m);
+			if (cls == IDCMP_GADGETUP)
+				id = g->GadgetID;
+			else if (cls == IDCMP_RAWKEY)
+				id = code == RAW_RETURN || code == RAW_R ? ID_REPL_YES
+				     : code == RAW_S   ? ID_REPL_SKIP
+				     : code == RAW_ESC ? ID_CANCEL
+				     : code == RAW_ALL ? ID_REPL_ALL : -1;
+			if (id == ID_REPL_YES)
+				result = FM_CLASH_REPLACE;
+			else if (id == ID_REPL_SKIP)
+				result = FM_CLASH_SKIP;
+			else if (id == ID_CANCEL)
+				result = FM_CLASH_CANCEL;
+			else if (id == ID_REPL_ALL) {
+				a = !a;
+				REPL_DRAW();
+			}
+		}
+	}
+#undef REPL_DRAW
+	drain(w);
+	close_dialog(w, parent);
+	*all = a;
+	return result;
+}
+
 // ---- Options card (change options-card) -----------------------------------------
 
 #define ID_OPT_TB 30

@@ -32,7 +32,7 @@ static int dev_tried;
 static int sig = -1;
 static int use_internal; // current operation goes to the internal buffer
 static int writing_ok;
-static UBYTE internal[INTERNAL_SIZE];
+static UBYTE *internal; // INTERNAL_SIZE, allocated on its first write
 static ULONG internal_len, pos; // fill level / stream position
 
 int fm_clip_internal(void) {
@@ -77,6 +77,9 @@ static int open_device(void) {
 }
 
 void fm_clip_shutdown(void) {
+	if (internal)
+		fm_mem_free(internal, INTERNAL_SIZE);
+	internal = 0;
 	if (dev_open)
 		CloseDevice((struct IORequest *)&req);
 	dev_open = 0;
@@ -89,6 +92,8 @@ static int put(const void *data, ULONG len) {
 	if (use_internal) {
 		if (internal_len + len > INTERNAL_SIZE)
 			return FM_ERR_FULL;
+		if (!internal && !(internal = fm_mem_alloc(INTERNAL_SIZE)))
+			return FM_ERR_NOMEM; // (only used without clipboard.device)
 		memcpy(internal + internal_len, data, len);
 		internal_len += len;
 		return 0;
@@ -102,7 +107,7 @@ static int put(const void *data, ULONG len) {
 
 static int get(void *data, ULONG len) {
 	if (use_internal) {
-		if (pos + len > internal_len)
+		if (!internal || pos + len > internal_len)
 			return FM_ERR_IO;
 		memcpy(data, internal + pos, len);
 		pos += len;

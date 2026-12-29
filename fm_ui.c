@@ -437,7 +437,9 @@ static void gt_free(void) {
 }
 
 static int gt_menus(struct Screen *scr) {
-	static struct NewMenu nm[FM_MENU_COUNT + NCMDS + 1];
+	// The NewMenu array is only read by CreateMenus: held while building.
+	const ULONG nm_size = sizeof(struct NewMenu) * (FM_MENU_COUNT + NCMDS + 1);
+	struct NewMenu *nm;
 	static char keys[NCMDS][2];
 	struct TagItem look[2];
 	struct Menu *mm;
@@ -450,11 +452,12 @@ static int gt_menus(struct Screen *scr) {
 	if (!GadToolsBase)
 		return 0;
 	visual_info = GetVisualInfoA(scr, 0);
-	if (!visual_info) {
+	nm = visual_info ? (struct NewMenu *)fm_mem_alloc(nm_size) : 0;
+	if (!nm) {
 		gt_free();
 		return 0;
 	}
-	memset(nm, 0, sizeof(nm));
+	memset(nm, 0, nm_size);
 	for (m = 0; m < FM_MENU_COUNT; m++) {
 		nm[n].nm_Type = NM_TITLE;
 		nm[n++].nm_Label = (STRPTR)menu_names[m];
@@ -485,6 +488,7 @@ static int gt_menus(struct Screen *scr) {
 	look[0].ti_Data = IntuitionBase->LibNode.lib_Version >= 39;
 	look[1].ti_Tag = TAG_DONE;
 	mm = CreateMenusA(nm, 0);
+	fm_mem_free(nm, nm_size);
 	if (!mm) {
 		gt_free();
 		return 0;
@@ -1297,6 +1301,51 @@ static int count_sources(struct fm_progress *pr, ULONG *items, ULONG *bytes) {
 	return 0;
 }
 
+// ---- name clashes (change replace-existing) -------------------------------------
+// A file in the way at the destination: ask (fm_ask_replace), unless "the
+// same for the rest" was ticked in this command. An object and its icon
+// (X, X.info) get one answer: whichever comes first is asked about.
+static int clash_all;               // the answer for the rest, 0 = ask
+static char clash_last[FM_MAX_PATH]; // the last path asked about
+static int clash_last_a;            // and its answer
+
+static void clash_reset(struct fm_progress *pr) {
+	clash_all = clash_last_a = 0;
+	clash_last[0] = 0;
+	pr->clash = 0; // set by the caller once the progress is up
+}
+
+// a is b + ".info" (names ignoring case).
+static int icon_of_name(const char *a, const char *b) {
+	int la = (int)strlen(a), lb = (int)strlen(b), i;
+	if (la != lb + 5 || !ends_with_ci(a, ".info"))
+		return 0;
+	for (i = 0; i < lb; i++)
+		if (fm_lower((UBYTE)a[i]) != fm_lower((UBYTE)b[i]))
+			return 0;
+	return 1;
+}
+
+static int ui_clash(struct fm_progress *p, const char *dst,
+		    const struct fm_entry *src, const struct fm_entry *old) {
+	int a, all = 0, l = (int)strlen(dst);
+	(void)p;
+	if (clash_all)
+		return clash_all;
+	if (clash_last_a && (icon_of_name(dst, clash_last)
+			     || icon_of_name(clash_last, dst)))
+		return clash_last_a; // the other half of the pair
+	busy(0);
+	a = fm_ask_replace(win, dst, src, old, &all);
+	busy(1);
+	if (l < FM_MAX_PATH)
+		memcpy(clash_last, dst, (unsigned long)l + 1);
+	clash_last_a = a;
+	if (all && a != FM_CLASH_CANCEL)
+		clash_all = a;
+	return a;
+}
+
 // Source entry k (in counting order) is done: counters to its share.
 static void snap(struct fm_progress *pr, ULONG k) {
 	if (k >= bcnt_n || k >= bcnt_cap)
@@ -1322,6 +1371,8 @@ static void run_batch(int move, const char *dest_dir, const char *title,
 
 	busy(1);
 	fm_progress_begin(&pr, win, title, 0, 0);
+	clash_reset(&pr);
+	pr.clash = ui_clash;
 	if (count_sources(&pr, &items, &bytes))
 		err = FM_ERR_CANCEL;
 	else
@@ -1341,6 +1392,18 @@ static void run_batch(int move, const char *dest_dir, const char *title,
 			continue;
 		}
 		err = move ? fm_op_move(src, dst, &pr) : fm_op_copy(src, dst, &pr);
+		if (err == FM_ERR_EXISTS) { // onto itself: nothing to do
+			skipped++;
+			skip_err = err;
+			err = 0;
+			snap(&pr, fk);
+			continue;
+		}
+		if (err == FM_SKIPPED) { // counted in pr.skipped; its icon
+			err = 0;         // stays with it
+			snap(&pr, fk);
+			continue;
+		}
 		if (err)
 			break;
 		{ // the object's icon goes along
@@ -1349,7 +1412,7 @@ static void run_batch(int move, const char *dest_dir, const char *title,
 				err = ie;
 				break;
 			}
-			if (ie) { // e.g. an icon of that name is already there
+			if (ie < 0) { // e.g. could not be written
 				skipped++;
 				skip_err = ie;
 			}
@@ -1370,7 +1433,11 @@ static void run_batch(int move, const char *dest_dir, const char *title,
 	fm_progress_end(&pr);
 	busy(0);
 	drain_main_input();
-	if (skipped) // the objects went; some icons stayed where they were
+	if (pr.skipped) {
+		skipped += pr.skipped;
+		skip_err = pr.skip_err;
+	}
+	if (skipped) // something stayed as it was
 		report2(verb, done, total - paired, err, skipped, skip_err);
 	else
 		report(verb, done, total - paired, err, 0);
@@ -1697,6 +1764,8 @@ static void cmd_paste(void) {
 	busy(1);
 	fm_progress_begin(&pr, win, h.op == FM_CLIP_CUT ? "Moving" : "Pasting",
 			  0, 0);
+	clash_reset(&pr);
+	pr.clash = ui_clash;
 	{ // counting pass over the clip's entries, then read them again
 		ULONG items = 0, bytes = 0;
 		bcnt_start(h.count);
@@ -1746,11 +1815,15 @@ static void cmd_paste(void) {
 		}
 		r = h.op == FM_CLIP_CUT ? fm_op_move(src, dst, &pr)
 					: fm_op_copy(src, dst, &pr);
+		if (r == FM_SKIPPED) { // counted in pr.skipped; its icon
+			snap(&pr, i);  // stays with it
+			continue;
+		}
 		if (!r) { // the object's icon goes along (icon-pairs)
 			int ie = icon_along(h.op == FM_CLIP_CUT, src, dst, &pr);
 			if (ie == FM_ERR_CANCEL)
 				r = ie;
-			else if (ie) {
+			else if (ie < 0) {
 				skipped++;
 				skip_err = ie;
 			}
@@ -1785,6 +1858,10 @@ static void cmd_paste(void) {
 	fm_progress_end(&pr);
 	busy(0);
 	drain_main_input();
+	if (pr.skipped) {
+		skipped += pr.skipped;
+		skip_err = pr.skip_err;
+	}
 	if (h.op == FM_CLIP_CUT && !err && !skipped)
 		fm_clip_clear(); // the entries have moved: the clip is spent
 	report2(h.op == FM_CLIP_CUT ? "Moved" : "Pasted", done, h.count - paired,
@@ -4312,9 +4389,10 @@ static void tip_tick(WORD mx, WORD my) {
 // Esc goes back to the titles, Esc there closes. Shift+F10 opens the
 // context menu of the pane's cursor entry, or of the tree's cursor node.
 #define KM_MAX 32
+typedef char km_label[32];
 static int key_menu(void) {
 	static const char *labels[KM_MAX];
-	static char text[KM_MAX][32];
+	km_label *text; // the labels, held while the menu is open
 	static UBYTE cmd_of[KM_MAX];
 	UBYTE en[KM_MAX], ten[FM_MENU_COUNT];
 	struct fm_popup_at at;
@@ -4324,6 +4402,9 @@ static int key_menu(void) {
 
 	for (i = 0; i < FM_MENU_COUNT; i++)
 		ten[i] = 1;
+	text = (km_label *)fm_mem_alloc(KM_MAX * sizeof(km_label));
+	if (!text)
+		return 0;
 	for (;;) {
 		modal(1);
 		r = fm_popup_ex(win, x, y, menu_names, ten, FM_MENU_COUNT, m,
@@ -4332,7 +4413,7 @@ static int key_menu(void) {
 		if (r == FM_POPUP_RIGHT)
 			r = at.cur;
 		if (r < 0)
-			return 0; // Esc, or a click elsewhere
+			break; // Esc, or a click elsewhere
 		m = r;
 		// The menu's commands; ticks line up when the menu has any.
 		for (i = 0, ticks = 0; i < NCMDS; i++)
@@ -4370,11 +4451,16 @@ static int key_menu(void) {
 				(WORD)(at.cur_y - 2 - 4), labels, en, n, 0,
 				FM_POPUP_KEY_LEFT | FM_POPUP_KEY_ESC, 0);
 		modal(0);
-		if (r >= 0)
-			return cmd_of[r] != FM_CMD_NONE ? dispatch(cmd_of[r]) : 0;
+		if (r >= 0) {
+			int c = cmd_of[r];
+			fm_mem_free(text, KM_MAX * sizeof(km_label));
+			return c != FM_CMD_NONE ? dispatch(c) : 0;
+		}
 		if (r != FM_POPUP_LEFT && r != FM_POPUP_ESC)
-			return 0; // a click elsewhere
+			break; // a click elsewhere
 	}
+	fm_mem_free(text, KM_MAX * sizeof(km_label));
+	return 0;
 }
 
 static int key_context_menu(void) {
