@@ -36,9 +36,9 @@ emulator.
 
 | Disk | For | Download |
 |---|---|---|
-| 68000 | Every Amiga: Kickstart 1.3 or later, 512K or more | [filemanager-uat.adf](https://github.com/feralCheese/amiga-filemanager/releases/download/v1.1/filemanager-uat.adf) |
-| 68020/030 | A 68020 or 68030 and 1 MB or more | [filemanager-uat-030.adf](https://github.com/feralCheese/amiga-filemanager/releases/download/v1.1/filemanager-uat-030.adf) |
-| 68040/060 | A 68040 or 68060 and 1 MB or more | [filemanager-uat-060.adf](https://github.com/feralCheese/amiga-filemanager/releases/download/v1.1/filemanager-uat-060.adf) |
+| 68000 | Every Amiga: Kickstart 1.3 or later, 512K or more | [filemanager-uat.adf](https://github.com/feralCheese/amiga-filemanager/releases/download/v1.2/filemanager-uat.adf) |
+| 68020/030 | A 68020 or 68030 and 1 MB or more | [filemanager-uat-030.adf](https://github.com/feralCheese/amiga-filemanager/releases/download/v1.2/filemanager-uat-030.adf) |
+| 68040/060 | A 68040 or 68060 and 1 MB or more | [filemanager-uat-060.adf](https://github.com/feralCheese/amiga-filemanager/releases/download/v1.2/filemanager-uat-060.adf) |
 
 - All three have the same features. The 68020+ builds are compiled for
   speed.
