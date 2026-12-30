@@ -10,14 +10,6 @@ void fm_provider_register(const struct fm_provider_ops *ops) {
 		providers[provider_count++] = ops;
 }
 
-void fm_provider_replace(const struct fm_provider_ops *was,
-			 const struct fm_provider_ops *with) {
-	int i;
-	for (i = 0; i < provider_count; i++)
-		if (providers[i] == was)
-			providers[i] = with;
-}
-
 const struct fm_provider_ops *fm_provider_for_path(const char *path) {
 	const struct fm_provider_ops *best = 0, *fallback = 0;
 	int best_score = 0, i;
@@ -58,6 +50,34 @@ ULONG fm_dos_stamp(const struct fm_entry *e) {
 	return ((ULONG)(e->year - 1980) << 25) | ((ULONG)e->month << 21)
 	       | ((ULONG)e->day << 16) | ((ULONG)e->hour << 11)
 	       | ((ULONG)e->minute << 5) | (ULONG)(e->second >> 1);
+}
+
+static char note_path[FM_MAX_PATH], note_text[FM_MAX_COMMENT];
+
+void fm_comment_copy(char *out, const UBYTE *src, ULONG n) {
+	ULONG i;
+	for (i = 0; i < n && i < FM_MAX_COMMENT - 1 && src[i]; i++)
+		out[i] = (char)src[i];
+	out[i] = 0;
+}
+
+void fm_comment_remember(const char *path, const char *text) {
+	int i;
+	for (i = 0; i < FM_MAX_PATH - 1 && path[i]; i++)
+		note_path[i] = path[i];
+	note_path[i] = 0;
+	fm_comment_copy(note_text, (const UBYTE *)text, FM_MAX_COMMENT);
+}
+
+int fm_comment_recall(const char *path, char *out) {
+	int i;
+	for (i = 0; note_path[i] && note_path[i] == path[i]; i++)
+		;
+	if (!i || note_path[i] || path[i])
+		return 0;
+	note_path[0] = 0;
+	fm_comment_copy(out, (const UBYTE *)note_text, FM_MAX_COMMENT);
+	return 1;
 }
 
 int fm_provider_list(const struct fm_provider_ops **out, int max) {

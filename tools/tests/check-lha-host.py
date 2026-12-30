@@ -13,7 +13,9 @@ lha-host/build.sh against:
      extract byte-identically with fm_lha itself AND with the delharc
      reference extractor; a cancelled (cut-off) entry must leave a valid
      archive without it. Every entry carries its own date (change
-     keep-file-dates), read back by fm_lha and by lhasa.
+     keep-file-dates), read back by fm_lha and by lhasa, and its own
+     comment (change keep-file-comments), read back by fm_lha and delharc;
+  4. note-fixtures/: comments in each of the three places LHA has for them.
 
 Usage: python check-lha-host.py   (builds lhahost.exe first)
 """
@@ -24,6 +26,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import importlib.util
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 HOST = os.path.join(HERE, "lha-host")
@@ -36,6 +39,8 @@ DELHARC = os.path.join(REPO, "src-research", "delharc", "target", "release",
 LHASA = os.path.join(HOST, "lhasa", "lhasa_x.exe")
 # -lh2-/-lh3- reference built from LHa for UNIX's own decoders (lhaunix/).
 LHAUNIX = os.path.join(HOST, "lhaunix", "lhaunix_ref.exe")
+DELHARC_LIST = os.path.join(HOST, "delharc", "target", "release",
+                            "delharc_list.exe")
 CORPUS = os.path.join(REPO, "src-research", "lhasa", "test", "archives")
 
 fails = []
@@ -230,6 +235,45 @@ def damaged(tmp):
     open(os.path.join(work, "not.lzh"), "wb").write(b"hello, not an lha" * 9)
     rc, out = run(["list", "not.lzh"], work)
     check(rc != 0 and "BADARCHIVE" in out, "non-LHA file -> BADARCHIVE")
+
+
+def tabbed(text):
+    return dict(l.split("\t", 1) for l in text.splitlines() if "\t" in l)
+
+
+def comments(tmp):
+    print("comments:")
+    spec = importlib.util.spec_from_file_location(
+        "mnf", os.path.join(HERE, "make-note-fixtures.py"))
+    mnf = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mnf)
+    work = os.path.join(tmp, "cm")
+    os.makedirs(work)
+    for name in ("amiga", "x3f", "x71"):
+        arch = name + ".lha"
+        shutil.copy(os.path.join(mnf.OUT, arch), work)
+        rc, out = run(["notes", arch], work)
+        check(rc == 0 and tabbed(out) == mnf.WANT, arch + ": names and comments")
+        r = subprocess.run([DELHARC_LIST, os.path.join(work, arch)],
+                           capture_output=True, text=True)
+        check(tabbed(r.stdout) == mnf.WANT, arch + ": delharc reads the same")
+    make_tree(work)
+    rc, out = run(["pack", "new.lha", "src"], work)
+    want = tabbed("\n".join(l[6:] for l in out.splitlines()
+                            if l.startswith("noted ")))
+    rc2, out = run(["notes", "new.lha"], work)
+    own = {k.rstrip("/"): v for k, v in tabbed(out).items()}
+    lens = sorted(len(v) for v in want.values())
+    check(rc == 0 and rc2 == 0 and own == want and lens[0] == 0
+          and lens[-1] == 79, "packed comments read back (%d entries, %r)"
+          % (len(want), lens))
+    r = subprocess.run([DELHARC_LIST, os.path.join(work, "new.lha")],
+                       capture_output=True, text=True)
+    ref = {k.rstrip("/"): v for k, v in tabbed(r.stdout).items()}
+    check(ref == want, "delharc (reference) reads the same comments and names")
+    if ref != want:
+        print(r.stderr, {k: (v, ref.get(k)) for k, v in want.items()
+                         if ref.get(k) != v})
 
 
 def make_tree(root):
@@ -442,6 +486,7 @@ def main():
         fixtures(tmp)
         damaged(tmp)
         packing(tmp)
+        comments(tmp)
         lh23(tmp)
         corpus(tmp)
     finally:

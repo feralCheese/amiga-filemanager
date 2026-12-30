@@ -29,6 +29,11 @@ if [ -d "$U" ]; then
     "$R/ref.c" "$R/shuf.c" "$R/maketbl.c" "$R/maketree.c"
   echo built "$HERE/lhaunix/lhaunix_ref.exe"
 fi
+# delharc's view of names and comments (delharc/src/main.rs).
+if [ -d "$FM/../../src-research/delharc" ]; then
+  (cd "$HERE/delharc" && cargo build --release --offline --quiet)
+  echo built "$HERE/delharc/target/release/delharc_list.exe"
+fi
 # Second reference implementation: lhasa (fragglet/lhasa) as a library.
 L="$FM/../../src-research/lhasa/lib"
 if [ -d "$L" ] && [ ! -f "$HERE/lhasa/lhasa_x.exe" ]; then

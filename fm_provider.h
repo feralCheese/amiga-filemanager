@@ -20,6 +20,7 @@
 #define FM_MAX_PATH 128
 #define FM_MAX_NAME 32 // display name; full name lives in the path
 #define FM_MAX_DEV 8   // device name of a root ("DF0"), see roots()
+#define FM_MAX_COMMENT 80 // an object's comment with its NUL (fib_Comment)
 
 // --- Amiga protection bits: the PRIMARY attribute vocabulary (design D4).
 // Bit positions match AmigaDOS fib_Protection (FIBB_*); h (hidden) is bit 7,
@@ -156,6 +157,18 @@ struct fm_provider_ops {
 	// the target cannot store becomes the nearest one it can. Returns 0
 	// or FM_ERR_*; no requester (change keep-file-dates).
 	int (*set_date)(const char *path, const struct fm_entry *e);
+	// Comments (change keep-file-comments); each may be NULL. Not part of
+	// fm_entry: 80 bytes more in every directory walk.
+	// get_comment(): path's comment into out (FM_MAX_COMMENT bytes), ""
+	// if it has none. Cheap straight after stat() of the same path.
+	// set_comment(): give a finished object its comment; no requester.
+	// next_comment(): the comment of the entry that the next open() for
+	// writing or mkdir() creates - for archives, whose headers are
+	// written before the data and cannot grow. Used up by that call,
+	// also when it fails.
+	int (*get_comment)(const char *path, char *out);
+	int (*set_comment)(const char *path, const char *text);
+	void (*next_comment)(const char *text);
 
 	// Optional (may be NULL): free and total space, in KB, of the volume
 	// holding path - for the status bar. Returns 0 or FM_ERR_*.
@@ -224,14 +237,20 @@ int fm_date_usable(const struct fm_entry *e);
 // nearest end of that range.
 ULONG fm_dos_stamp(const struct fm_entry *e);
 
+// For archive providers: stat() has just read path's header, so it leaves
+// the comment here, and get_comment() need not search the archive again.
+// Recalling forgets it. fm_comment_recall() returns 0 if it is not path's.
+void fm_comment_remember(const char *path, const char *text);
+int fm_comment_recall(const char *path, char *out);
+// Copy at most n bytes of a comment, up to a NUL and to what AmigaDOS
+// allows; out holds FM_MAX_COMMENT bytes.
+void fm_comment_copy(char *out, const UBYTE *src, ULONG n);
+
 // --- Registry: locations are routed to providers by their claims() score;
 // the provider registered with claims == NULL takes everything else.
 // Registered once at startup into a fixed table (FM_MAX_PROVIDERS).
 #define FM_MAX_PROVIDERS 4
 void fm_provider_register(const struct fm_provider_ops *ops);
-// Test builds: put with in the place of was (the self-test's timing).
-void fm_provider_replace(const struct fm_provider_ops *was,
-			 const struct fm_provider_ops *with);
 // Returns the provider with the highest claims() score, else the default.
 const struct fm_provider_ops *fm_provider_for_path(const char *path);
 // Iterate all registered providers (index 0..n-1); returns count.

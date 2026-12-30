@@ -335,6 +335,32 @@ static void walk(const char *loc, const char *rel, int mode) {
 	p->closedir(d);
 }
 
+// "path<TAB>comment" of everything below loc; each comment is read twice, after
+// a stat() and without one.
+static void notes(const char *loc, const char *rel) {
+	const struct fm_provider_ops *p = fm_provider_for_path(loc);
+	struct fm_file *d = p->opendir(loc);
+	struct fm_entry e, x;
+
+	while (d && p->readdir(d, &e) > 0) {
+		char sub[FM_MAX_PATH * 2], sr[FM_MAX_PATH * 2];
+		char a[FM_MAX_COMMENT], b[FM_MAX_COMMENT];
+		snprintf(sub, sizeof(sub), "%s%s%s", loc,
+			 loc[strlen(loc) - 1] == '/' ? "" : "/", e.name);
+		snprintf(sr, sizeof(sr), "%s%s%s", rel, *rel ? "/" : "", e.name);
+		if (p->stat(sub, &x) || p->get_comment(sub, a)
+		    || p->get_comment(sub, b) || strcmp(a, b)) {
+			printf("NOTE %s failed\n", sr);
+			failures++;
+		}
+		printf("%s%s\t%s\n", sr, e.is_dir ? "/" : "", a);
+		if (e.is_dir)
+			notes(sub, sr);
+	}
+	if (d)
+		p->closedir(d);
+}
+
 static ULONG prot_for(const char *name) {
 	ULONG h = 5381;
 	while (*name)
@@ -391,15 +417,40 @@ static void set_date(const char *loc, const char *rel) {
 	}
 }
 
+// A comment for each name (change keep-file-comments), "" for some. Off for
+// "packplain".
+static int with_notes = 1;
+static void note_for(const char *name, char *out) {
+	ULONG h = 5381, i, n;
+	const char *p;
+
+	for (p = name; *p; p++)
+		h = h * 33 + (UBYTE)*p;
+	n = h % 4 == 0 ? 0 : h % 4 == 1 ? 79 : 1 + h / 7 % 60;
+	if (!with_notes)
+		n = 0;
+	for (i = 0; i < n; i++)
+		out[i] = (char)('!' + (h / 5 + i * 7) % 90);
+	out[n] = 0;
+	for (i = 0; out[i]; i++)
+		if (out[i] == '%') // delharc's escape character
+			out[i] = '_';
+}
+
 static int cut_last;
 
 static int pack_one(const char *arch, const char *src, const char *rel) {
 	struct stat st;
 	char loc[FM_MAX_PATH * 2];
 
+	char note[FM_MAX_COMMENT];
+
 	snprintf(loc, sizeof(loc), "%s/%s", arch, rel);
 	if (stat(src, &st))
 		return printf("no %s\n", src), failures++, 0;
+	note_for(rel, note);
+	printf("noted %s\t%s\n", rel, note);
+	fm_lha_ops.next_comment(note);
 	if (S_ISDIR(st.st_mode)) {
 		DIR *d;
 		struct dirent *de;
@@ -475,6 +526,8 @@ int main(int argc, char **argv) {
 	snprintf(loc, sizeof(loc), "W:%s/", argv[2]);
 	if (!strcmp(argv[1], "list")) {
 		walk(loc, "", 0);
+	} else if (!strcmp(argv[1], "notes")) {
+		notes(loc, "");
 	} else if (!strcmp(argv[1], "extract") && argc >= 4) {
 		outdir = argv[3];
 		if (argc >= 5)
@@ -486,6 +539,7 @@ int main(int argc, char **argv) {
 		char arch[FM_MAX_PATH * 2];
 		int i, r;
 		cut_last = !strcmp(argv[1], "packcut");
+		with_notes = strcmp(argv[1], "packplain") != 0;
 		snprintf(arch, sizeof(arch), "W:%s", argv[2]);
 		r = fm_lha_ops.mkdir(loc); // the archive itself
 		if (r) {

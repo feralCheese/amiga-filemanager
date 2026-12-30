@@ -395,6 +395,27 @@ int fm_ados_set_date(const char *path, const struct fm_entry *e) {
 	return 0;
 }
 
+int fm_ados_get_comment(const char *path, char *out) {
+	struct fm_entry e;
+	int r = fm_ados_stat(path, &e);
+
+	out[0] = 0;
+	if (!r)
+		fm_comment_copy(out, (const UBYTE *)stat_fib.fib_Comment,
+				FM_MAX_COMMENT);
+	return r;
+}
+
+int fm_ados_set_comment(const char *path, const char *text) {
+	APTR old = fm_sys_quiet();
+	int r = 0;
+
+	if (!SetComment((CONST_STRPTR)path, (CONST_STRPTR)text))
+		r = fail_ioerr();
+	fm_sys_loud(old);
+	return r;
+}
+
 int fm_ados_unlink(const char *path, int force) {
 	struct fm_entry e;
 	int r = fm_ados_stat(path, &e);
@@ -608,6 +629,8 @@ const struct fm_provider_ops fm_amigados_ops = {
 	.mkdir = fm_ados_mkdir,
 	.set_prot = fm_ados_set_prot,
 	.set_date = fm_ados_set_date,
+	.get_comment = fm_ados_get_comment,
+	.set_comment = fm_ados_set_comment,
 	.volinfo = fm_ados_volinfo,
 	.roots = fm_ados_roots, // mounted volumes from the DosList
 	.empty_drives = fm_ados_empty_drives,

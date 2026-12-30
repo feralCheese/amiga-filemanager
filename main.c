@@ -347,7 +347,7 @@ static int fm_main(void) {
 	fm_doslist_report_console();
 	fm_doslist_report_drives();
 #endif
-#if FM_SELFTEST == 2
+#if FM_SELFTEST >= 2
 	// Only the date checks, then exit (tools/tests/t-dates.ps1).
 	fm_selftest_dates();
 	fm_pool_free();

@@ -223,6 +223,31 @@ static void keep_date(const struct fm_provider_ops *pd,
 		pd->set_date(dst_buf, se);
 }
 
+// The comment of the object being copied (change keep-file-comments). One
+// buffer is enough: a drawer's is used up before its contents are copied.
+static char comment[FM_MAX_COMMENT];
+
+// Read src_buf's comment, and announce it to a destination that has to know
+// it before it creates the entry (archives).
+static void take_comment(const struct fm_provider_ops *ps,
+			 const struct fm_provider_ops *pd) {
+	comment[0] = 0;
+	if (ps->get_comment && ps->get_comment(src_buf, comment))
+		comment[0] = 0;
+	if (pd->next_comment)
+		pd->next_comment(comment);
+}
+
+// Give the new object dst_buf that comment. Before its protection bits and
+// date, which SetComment must not disturb. A refusal is only counted.
+static void keep_comment(const struct fm_provider_ops *pd,
+			 struct fm_progress *pr) {
+	if (!comment[0] || pd->next_comment)
+		return;
+	if ((!pd->set_comment || pd->set_comment(dst_buf, comment)) && pr)
+		pr->comments_lost++;
+}
+
 // Copy the file's data src_buf -> dst_buf (a new name). On any failure or
 // cancel the partial destination is removed.
 static int copy_data(const struct fm_entry *se, struct fm_progress *pr) {
@@ -240,6 +265,7 @@ static int copy_data(const struct fm_entry *se, struct fm_progress *pr) {
 	in = ps->open(src_buf, FM_OPEN_READ);
 	if (!in)
 		return fail_at(src_buf, ps->error());
+	take_comment(ps, pd);
 	out = pd->open(dst_buf, FM_OPEN_WRITE);
 	if (!out) {
 		err = pd->error();
@@ -276,6 +302,7 @@ static int copy_data(const struct fm_entry *se, struct fm_progress *pr) {
 			pr->bytes_all -= pr->bytes_done; // it no longer exists
 		return err;
 	}
+	keep_comment(pd, pr);
 	// Preserve every protection bit (lossless, design D4).
 	err = pd->set_prot(dst_buf, ~0UL, se->prot, ~se->prot);
 	if (err)
@@ -310,9 +337,11 @@ static int copy_tree(struct fm_progress *pr) {
 			return skip(pr, FM_ERR_EXISTS); // a file has that name
 		merged = 1; // a drawer: the contents go into it
 	} else {
+		take_comment(ps, pd);
 		err = pd->mkdir(dst_buf);
 		if (err)
 			return fail_at(dst_buf, err);
+		keep_comment(pd, pr);
 	}
 	d = ps->opendir(src_buf);
 	if (!d)

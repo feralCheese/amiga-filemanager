@@ -14,11 +14,11 @@
 //   3    as 2 with 32-bit sizes (word size 4 at 0, header size at 24).
 // Extended header: [size][type][payload], size covering all three; a zero
 // size ends the chain. 0x00 CRC-16 of the whole header, 0x01 file name,
-// 0x02 directory (0xFF separators), 0x39 multi-volume, 0x40 MS-DOS
-// attributes, 0x50 Unix mode, 0x54 Unix time.
+// 0x02 directory (0xFF separators), 0x39 multi-volume, 0x3F comment, 0x40
+// MS-DOS attributes, 0x50 Unix mode, 0x54 Unix time, 0x71 comment (MorphOS).
 // Amiga LhA (OS 'A', and level 0) keeps the AmigaDOS protection byte in the
 // attribute field, r/w/e/d inverted as in a FileInfoBlock, and may append
-// a file comment after a NUL in the name.
+// a file comment after a NUL in the name (fm_lha writes it so, too).
 //
 // Every entry carries a CRC-16 of its data: reading checks it (and the
 // size) at the end of the entry, so damage is reported, not extracted.
@@ -124,6 +124,8 @@ static struct lfile lfiles[FM_LHA_MAX_FILES];
 static struct lsrc stat_src; // stat() scans with its own window
 static struct lent ltmp;     // scratch entry (stack is small)
 static UBYTE hbuf[HBUF];     // header scratch
+static char lnote[FM_MAX_COMMENT]; // comment of the header last read
+static char next_note[FM_MAX_COMMENT]; // see lha_next_comment()
 static char fname[FM_MAX_PATH], pname[FM_MAX_PATH]; // name parts
 static int last_err;
 
@@ -437,6 +439,15 @@ static void take_name(char *dst, const UBYTE *src, ULONG n, int nulcut,
 	dst[k] = 0;
 }
 
+// The comment behind the NUL of an Amiga name field, if there is one.
+static void take_note(const UBYTE *src, ULONG n) {
+	ULONG i;
+	for (i = 0; i < n && src[i]; i++)
+		;
+	if (i < n && !lnote[0])
+		fm_comment_copy(lnote, src + i + 1, n - i - 1);
+}
+
 // z->name = path + name, cleaned like lhasa does: empty and "." parts
 // dropped, ".." removes the part before it but never climbs above the
 // archive root (an archive must not reach outside the folder it is
@@ -513,10 +524,23 @@ static int walk_ext(struct lsrc *s, ULONG q, ULONG limit, int fsz,
 			r = src_get(s, ppos, hbuf, n);
 			if (r)
 				return r;
-			if (b[0] == 1)
+			if (b[0] == 1) {
 				take_name(fname, hbuf, n, amiga, 0);
-			else
+				if (amiga)
+					take_note(hbuf, n);
+			} else
 				take_name(pname, hbuf, n, 0, 1);
+			break;
+		}
+		case 0x3F:   // comment
+		case 0x71: { // comment, as MorphOS stores it
+			UBYTE t[FM_MAX_COMMENT];
+			ULONG n = plen < FM_MAX_COMMENT ? plen : FM_MAX_COMMENT;
+			r = src_get(s, ppos, t, n);
+			if (r)
+				return r;
+			if (n && t[0])
+				fm_comment_copy(lnote, t, n);
 			break;
 		}
 		case 0x39: // multi-volume
@@ -624,7 +648,7 @@ static int read_header(struct lsrc *s, ULONG off, struct lent *z) {
 	if (hbuf[2] != '-' || hbuf[6] != '-')
 		return FM_ERR_BADARCHIVE; // not an LHA header
 	memset(z, 0, sizeof(*z));
-	fname[0] = pname[0] = 0;
+	fname[0] = pname[0] = lnote[0] = 0;
 	set_method(z, hbuf + 2);
 	z->csize = rd32(hbuf + 7);
 	z->usize = rd32(hbuf + 11);
@@ -665,6 +689,8 @@ static int read_header(struct lsrc *s, ULONG off, struct lent *z) {
 		}
 		amiga = os == 'A' || (level == 0 && !unix_area);
 		take_name(fname, hbuf + 22, nl, amiga, 1);
+		if (amiga)
+			take_note(hbuf + 22, nl);
 		// A level 0/1 name may hold the whole path: split it.
 		{
 			char *sl = 0, *p;
@@ -811,6 +837,7 @@ static int find_entry(struct lsrc *s, const char *rel, struct lent *z) {
 	if (r < 0)
 		return r;
 	if (implied) {
+		lnote[0] = 0; // (the last header's)
 		memset(z, 0, sizeof(*z));
 		z->is_dir = 1;
 		z->prot = RWED;
@@ -1000,10 +1027,12 @@ static void header_sum(UBYTE *h) {
 }
 
 // Write a level-1 header for rel at off; *hlen = its length with the
-// extended header. dir: a -lhd- entry.
+// extended header. dir: a -lhd- entry. note: its comment, "" for none; it
+// goes into the name field behind a NUL, as Amiga LhA writes it.
 static int ws_header(ULONG off, const char *rel, int dir, ULONG prot,
-		     ULONG *hlen) {
+		     const char *note, ULONG *hlen) {
 	int n = rel_len(rel), cut = n, nl, dl, i;
+	int cl = note[0] ? (int)strlen(note) + 1 : 0; // with the NUL before it
 	UBYTE *h = whdr;
 	ULONG hs;
 
@@ -1015,8 +1044,14 @@ static int ws_header(ULONG off, const char *rel, int dir, ULONG prot,
 	// cut: start of the file name (dir: n, the whole path is directory)
 	nl = n - cut;
 	dl = dir ? n : (cut > 0 ? cut - 1 : 0);
-	if (nl > 200)
+	if (nl + cl > 200)
 		return FM_ERR_NOMEM;
+	memcpy(h + 22, rel + cut, (unsigned long)nl);
+	if (cl) {
+		h[22 + nl] = 0;
+		memcpy(h + 23 + nl, note, (unsigned long)cl - 1);
+		nl += cl; // from here on the length of the name field
+	}
 	hs = 25 + (ULONG)nl;
 	h[0] = (UBYTE)hs;
 	memcpy(h + 2, dir ? "-lhd-" : "-lh5-", 5);
@@ -1026,7 +1061,6 @@ static int ws_header(ULONG off, const char *rel, int dir, ULONG prot,
 	h[19] = (UBYTE)((prot ^ 0x0F) & 0xFF); // AmigaDOS: r/w/e/d inverted
 	h[20] = 1;
 	h[21] = (UBYTE)nl;
-	memcpy(h + 22, rel + cut, (unsigned long)nl);
 	wr16(h + 22 + nl, 0);   // CRC-16, patched on close
 	h[24 + nl] = 'A';       // made on an Amiga
 	wr16(h + 25 + nl, dl ? 3 + (ULONG)dl + 1 : 0);
@@ -1055,9 +1089,17 @@ static LONG ws_out(void *ctx, const UBYTE *buf, ULONG n) {
 	return (LONG)n;
 }
 
+// The announced comment into note; it serves one entry only.
+static void use_note(char *note) {
+	fm_comment_copy(note, (const UBYTE *)next_note, FM_MAX_COMMENT);
+	next_note[0] = 0;
+}
+
 static struct fm_file *ws_open(const char *arch, const char *rel) {
+	char note[FM_MAX_COMMENT];
 	ULONG hlen = 0;
 	int r = ws_begin(arch);
+	use_note(note);
 
 	if (!r && ws.writing)
 		r = FM_ERR_INUSE; // one entry at a time
@@ -1066,7 +1108,7 @@ static struct fm_file *ws_open(const char *arch, const char *rel) {
 	if (!r)
 		r = fm_lh5w_begin(ws_out, 0);
 	if (!r) {
-		r = ws_header(ws.pos, rel, 0, RWED, &hlen);
+		r = ws_header(ws.pos, rel, 0, RWED, note, &hlen);
 		if (r)
 			fm_lh5w_abort();
 	}
@@ -1318,6 +1360,7 @@ static int lha_stat(const char *path, struct fm_entry *e) {
 	for (nm = rel + n; nm > rel && nm[-1] != '/'; nm--)
 		;
 	fill(e, &ltmp, nm, (int)(rel + n - nm), r == 2);
+	fm_comment_remember(path, lnote);
 	return 0;
 }
 
@@ -1534,10 +1577,12 @@ static int lha_rename(const char *oldpath, const char *newpath) {
 
 static int lha_mkdir(const char *path) {
 	static char arch[FM_MAX_PATH];
+	char note[FM_MAX_COMMENT];
 	const char *rel;
 	ULONG hlen;
 	int r;
 
+	use_note(note);
 	if (!split(path, arch, &rel))
 		return fail(FM_ERR_NOTSUP);
 	r = ws_begin(arch);
@@ -1549,7 +1594,7 @@ static int lha_mkdir(const char *path) {
 		return fail(FM_ERR_INUSE);
 	if (ws_find(rel) != NOPOS)
 		return fail(FM_ERR_EXISTS);
-	r = ws_header(ws.pos, rel, 1, RWED, &hlen);
+	r = ws_header(ws.pos, rel, 1, RWED, note, &hlen);
 	if (r)
 		return fail(r);
 	ws.prev = ws.last;
@@ -1582,6 +1627,23 @@ static int lha_set_prot(const char *path, ULONG mask, ULONG setbits,
 	header_sum(whdr);
 	r = ws_put(off, whdr, (ULONG)whdr[0] + 2);
 	return r ? fail(r) : 0;
+}
+
+static int lha_get_comment(const char *path, char *out) {
+	struct fm_entry e;
+	int r = 0;
+
+	out[0] = 0;
+	if (!fm_comment_recall(path, out)) {
+		r = lha_stat(path, &e);
+		if (!r)
+			fm_comment_recall(path, out); // (none: the root)
+	}
+	return r;
+}
+
+static void lha_next_comment(const char *text) {
+	fm_comment_copy(next_note, (const UBYTE *)text, FM_MAX_COMMENT);
 }
 
 // The entry's own date in place of the time of packing.
@@ -1651,6 +1713,8 @@ const struct fm_provider_ops fm_lha_ops = {
 	.mkdir = lha_mkdir,
 	.set_prot = lha_set_prot,
 	.set_date = lha_set_date,
+	.get_comment = lha_get_comment,
+	.next_comment = lha_next_comment,
 	.volinfo = 0,
 	.flush = lha_flush,
 };

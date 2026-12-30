@@ -307,6 +307,8 @@ static int find_eocd(struct zsrc *s, ULONG *cd_off, UWORD *count) {
 	}
 }
 
+static char znote[FM_MAX_COMMENT]; // comment of the entry last read
+
 // Decode the central record at *off and advance *off past it.
 static int read_central(struct zsrc *s, ULONG *off, struct zent *z) {
 	UBYTE h[46];
@@ -338,6 +340,16 @@ static int read_central(struct zsrc *s, ULONG *off, struct zent *z) {
 	for (i = 0; i < n; i++)
 		if (z->name[i] == '\\')
 			z->name[i] = '/'; // some old DOS zippers
+	znote[0] = 0;
+	if (cl) {
+		UBYTE t[FM_MAX_COMMENT];
+		n = cl < FM_MAX_COMMENT ? cl : FM_MAX_COMMENT;
+		r = src_get(s, *off + 46 + nl + xl, t, n);
+		if (r)
+			return r;
+		fm_comment_copy(znote, t, n);
+		n = nl < FM_MAX_PATH - 1 ? nl : FM_MAX_PATH - 1;
+	}
 	while (z->name[skip] == '/')
 		skip++; // absolute names: treat as relative
 	for (i = 0; skip && i + skip <= n; i++)
@@ -428,8 +440,11 @@ static int find_entry(struct zsrc *s, const char *rel, struct zent *z) {
 			continue;
 		if (z->name[rlen] == 0)
 			return attr_dir(z) ? 2 : 1;
-		if (z->name[rlen] == '/')
+		if (z->name[rlen] == '/') {
+			if (z->name[rlen + 1])
+				znote[0] = 0; // (a/b/c's)
 			return 2; // explicit "a/b/" or implied by "a/b/c"
+		}
 	}
 	return 0;
 }
@@ -442,7 +457,8 @@ static int find_entry(struct zsrc *s, const char *rel, struct zent *z) {
 // then its data (deflated, or nothing for a directory); close() patches the
 // header. Protection bits travel in a private local extra field ("FM", the
 // Amiga protection word, positive logic) so set_prot() after the copy can
-// change them. flush() walks the local headers once and appends the central
+// change them; the entry's comment, if it has one, follows them there until
+// the central directory, where it belongs, is written. flush() walks the local headers once and appends the central
 // directory (host Amiga, protection in the high word of the external
 // attributes - Info-ZIP's convention, read back by prot_of()) and the EOCD.
 // One archive is written at a time; its own listing waits for flush().
@@ -450,7 +466,7 @@ static int find_entry(struct zsrc *s, const char *rel, struct zent *z) {
 #define ZIDX 256          // entries indexed for stat/set_prot/unlink
 #define NOPOS 0xFFFFFFFFUL
 #define EXTRA_FM 0x4D46   // "FM" little-endian
-#define LOCAL_EXTRA 8     // ID, size, protection
+#define LOCAL_EXTRA 8     // ID, size, protection [, comment]
 
 static struct {
 	UBYTE active, writing;
@@ -469,7 +485,8 @@ static struct {
 	ULONG idx_hash[ZIDX], idx_off[ZIDX];
 } ws;
 
-static UBYTE whdr[46 + FM_MAX_PATH + LOCAL_EXTRA]; // header scratch
+static UBYTE whdr[46 + FM_MAX_PATH + LOCAL_EXTRA + FM_MAX_COMMENT]; // header scratch
+static char next_note[FM_MAX_COMMENT]; // see zip_next_comment()
 
 static void wr16(UBYTE *p, ULONG v) {
 	p[0] = (UBYTE)v;
@@ -552,12 +569,22 @@ static int ws_entry(ULONG off, struct zent *z, ULONG *next) {
 	if (r)
 		return r;
 	z->name[n] = 0;
+	znote[0] = 0;
 	if (xl >= LOCAL_EXTRA) {
 		r = ws_get(off + 30 + nl, whdr, LOCAL_EXTRA);
 		if (r)
 			return r;
-		if (rd16(whdr) == EXTRA_FM)
+		if (rd16(whdr) == EXTRA_FM) {
+			ULONG cl = rd16(whdr + 2) - 4;
 			z->ext = rd32(whdr + 4) << 16;
+			if (cl && cl < FM_MAX_COMMENT) {
+				r = ws_get(off + 30 + nl + LOCAL_EXTRA,
+					   (UBYTE *)znote, cl);
+				if (r)
+					return r;
+				znote[cl] = 0;
+			}
+		}
 	}
 	*next = off + 30 + nl + xl + z->csize;
 	return 0;
@@ -625,9 +652,12 @@ static int ws_begin(const char *arch) {
 	return 0;
 }
 
-// Write a local header for name (nlen bytes) at off.
-static int ws_local(ULONG off, const char *name, int nlen, UWORD method,
-		    ULONG crc, ULONG csize, ULONG usize, ULONG prot) {
+// Write a local header for name (nlen bytes) at off, with the announced
+// comment, which is used up. Returns the header's length or FM_ERR_*.
+static LONG ws_local(ULONG off, const char *name, int nlen, UWORD method,
+		     ULONG crc, ULONG csize, ULONG usize, ULONG prot) {
+	ULONG cl = strlen(next_note), len = 30 + (ULONG)nlen + LOCAL_EXTRA + cl;
+	int r;
 	wr32(whdr, SIG_LOCAL);
 	wr16(whdr + 4, 20);     // version needed: deflate
 	wr16(whdr + 6, 0);      // flags
@@ -638,12 +668,15 @@ static int ws_local(ULONG off, const char *name, int nlen, UWORD method,
 	wr32(whdr + 18, csize);
 	wr32(whdr + 22, usize);
 	wr16(whdr + 26, (ULONG)nlen);
-	wr16(whdr + 28, LOCAL_EXTRA);
+	wr16(whdr + 28, LOCAL_EXTRA + cl);
 	memcpy(whdr + 30, name, (unsigned long)nlen);
 	wr16(whdr + 30 + nlen, EXTRA_FM);
-	wr16(whdr + 32 + nlen, 4);
+	wr16(whdr + 32 + nlen, 4 + cl);
 	wr32(whdr + 34 + nlen, prot & FM_PROT_ALL);
-	return ws_put(off, whdr, 30 + (ULONG)nlen + LOCAL_EXTRA);
+	memcpy(whdr + 38 + nlen, next_note, cl);
+	next_note[0] = 0;
+	r = ws_put(off, whdr, len);
+	return r ? r : (LONG)len;
 }
 
 static void ws_index(const char *rel, ULONG off) {
@@ -678,6 +711,7 @@ static LONG ws_out(void *ctx, const UBYTE *buf, ULONG n) {
 
 static struct fm_file *ws_open(const char *arch, const char *rel) {
 	static char name[FM_MAX_PATH];
+	LONG hlen = 0;
 	int n, r = ws_begin(arch);
 
 	if (!r && ws.writing)
@@ -691,17 +725,20 @@ static struct fm_file *ws_open(const char *arch, const char *rel) {
 	if (!r)
 		r = fm_deflate_begin(ws_out, 0);
 	if (!r) {
-		r = ws_local(ws.pos, name, n, 8, 0, 0, 0, RWED);
-		if (r)
+		hlen = ws_local(ws.pos, name, n, 8, 0, 0, 0, RWED);
+		if (hlen < 0) {
+			r = (int)hlen;
 			fm_deflate_abort();
+		}
 	}
 	if (r) {
+		next_note[0] = 0;
 		fail(r);
 		return 0;
 	}
 	ws.prev = ws.last;
 	ws.last = ws.pos;
-	ws.data = ws.pos + 30 + (ULONG)n + LOCAL_EXTRA;
+	ws.data = ws.pos + (ULONG)hlen;
 	ws.crc = ws.usize = ws.csize = 0;
 	ws.cur_hash = name_hash(rel, rel_len(rel));
 	ws.failed = 0;
@@ -920,6 +957,7 @@ static int zip_stat(const char *path, struct fm_entry *e) {
 	for (nm = rel + n; nm > rel && nm[-1] != '/'; nm--)
 		;
 	fill(e, &ztmp, nm, (int)(rel + n - nm), r == 2);
+	fm_comment_remember(path, znote);
 	return 0;
 }
 
@@ -1102,9 +1140,10 @@ static int zip_rename(const char *oldpath, const char *newpath) {
 	return fail(FM_ERR_NOTSUP);
 }
 
-static int zip_mkdir(const char *path) {
+static int make_dir(const char *path) {
 	static char arch[FM_MAX_PATH], name[FM_MAX_PATH];
 	const char *rel;
+	LONG hlen;
 	int n, r;
 
 	if (!split(path, arch, &rel))
@@ -1121,15 +1160,21 @@ static int zip_mkdir(const char *path) {
 	n = ws_name(rel, 1, name);
 	if (n < 0)
 		return fail(n);
-	r = ws_local(ws.pos, name, n, 0, 0, 0, 0, RWED);
-	if (r)
-		return fail(r);
+	hlen = ws_local(ws.pos, name, n, 0, 0, 0, 0, RWED);
+	if (hlen < 0)
+		return fail((int)hlen);
 	ws.prev = ws.last;
 	ws.last = ws.pos;
 	ws_index(rel, ws.pos);
-	ws.pos += 30 + (ULONG)n + LOCAL_EXTRA;
+	ws.pos += (ULONG)hlen;
 	ws.count++;
 	return 0;
+}
+
+static int zip_mkdir(const char *path) {
+	int r = make_dir(path);
+	next_note[0] = 0; // used up, also when nothing was written
+	return r;
 }
 
 static int zip_set_prot(const char *path, ULONG mask, ULONG setbits,
@@ -1163,6 +1208,23 @@ static int zip_set_prot(const char *path, ULONG mask, ULONG setbits,
 	return r ? fail(r) : 0;
 }
 
+static int zip_get_comment(const char *path, char *out) {
+	struct fm_entry e;
+	int r = 0;
+
+	out[0] = 0;
+	if (!fm_comment_recall(path, out)) {
+		r = zip_stat(path, &e);
+		if (!r)
+			fm_comment_recall(path, out); // (none: the root)
+	}
+	return r;
+}
+
+static void zip_next_comment(const char *text) {
+	fm_comment_copy(next_note, (const UBYTE *)text, FM_MAX_COMMENT);
+}
+
 // The entry's own date in place of the time of packing; zip_flush() copies
 // it into the central directory.
 static int zip_set_date(const char *path, const struct fm_entry *e) {
@@ -1187,7 +1249,7 @@ static int zip_set_date(const char *path, const struct fm_entry *e) {
 // Finish the archive being written: central directory + EOCD, close.
 static int zip_flush(const char *path) {
 	const char *rel;
-	ULONG off = 0, out, next, nl, ext, comment;
+	ULONG off = 0, out, next, nl, cl, ext, comment;
 	UWORD i;
 	int r = 0;
 
@@ -1204,6 +1266,7 @@ static int zip_flush(const char *path) {
 		if (r)
 			break;
 		nl = strlen(ztmp.name);
+		cl = strlen(znote);
 		ext = ztmp.ext;
 		if (nl && ztmp.name[nl - 1] == '/')
 			ext |= 0x10; // MS-DOS directory bit, for other tools
@@ -1220,14 +1283,15 @@ static int zip_flush(const char *path) {
 		wr32(whdr + 24, ztmp.usize);
 		wr16(whdr + 28, nl);
 		wr16(whdr + 30, 0);     // extra
-		wr16(whdr + 32, 0);     // comment
+		wr16(whdr + 32, cl);    // comment
 		wr16(whdr + 34, 0);     // disk
 		wr16(whdr + 36, 0);     // internal attributes
 		wr32(whdr + 38, ext);
 		wr32(whdr + 42, off);
 		memcpy(whdr + 46, ztmp.name, nl);
-		r = ws_put(out, whdr, 46 + nl);
-		out += 46 + nl;
+		memcpy(whdr + 46 + nl, znote, cl);
+		r = ws_put(out, whdr, 46 + nl + cl);
+		out += 46 + nl + cl;
 		off = next;
 	}
 	if (!r) {
@@ -1274,6 +1338,8 @@ const struct fm_provider_ops fm_zip_ops = {
 	.mkdir = zip_mkdir,
 	.set_prot = zip_set_prot,
 	.set_date = zip_set_date,
+	.get_comment = zip_get_comment,
+	.next_comment = zip_next_comment,
 	.volinfo = 0,
 	.flush = zip_flush,
 };

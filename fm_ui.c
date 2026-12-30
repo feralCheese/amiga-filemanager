@@ -1005,6 +1005,16 @@ static void report2(const char *verb, ULONG done, ULONG total, int err,
 	}
 }
 
+// Appended to the line report() or report2() has just written, when a
+// destination would not take some comments (change keep-file-comments).
+static void report_comments(ULONG lost) {
+	if (!lost)
+		return;
+	fm_bs(", ");
+	fm_bn((LONG)lost);
+	fm_bs(lost == 1 ? " comment not kept" : " comments not kept");
+}
+
 static void report(const char *verb, ULONG done, ULONG total, int err,
 		   ULONG skipped) {
 	report2(verb, done, total, err, skipped, 0);
@@ -1447,6 +1457,7 @@ static void run_batch(int move, const char *dest_dir, const char *title,
 		report2(verb, done, total - paired, err, skipped, skip_err);
 	else
 		report(verb, done, total - paired, err, 0);
+	report_comments(pr.comments_lost);
 	after_op();
 }
 
@@ -1872,6 +1883,7 @@ static void cmd_paste(void) {
 		fm_clip_clear(); // the entries have moved: the clip is spent
 	report2(h.op == FM_CLIP_CUT ? "Moved" : "Pasted", done, h.count - paired,
 		err, skipped, skip_err);
+	report_comments(pr.comments_lost);
 	after_op();
 }
 

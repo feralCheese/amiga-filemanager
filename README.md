@@ -61,9 +61,9 @@ emulator.
 - **File operations:** Open, Copy, Move, Rename, Delete, New Drawer, Copy To
   and Move To with a drawer picker, and editing of protection bits. Batch
   operations show progress and can be cancelled. Copies keep the original's
-  date as well as its protection bits, also into and out of archives. (The
-  AmigaDOS `Copy` command gives copies a new date unless you add `CLONE` or
-  `DATE`.)
+  date and comment as well as its protection bits, also into and out of
+  archives. (The AmigaDOS `Copy` command gives copies a new date and no
+  comment unless you add `CLONE`, or `DATES` and `COM`.)
 - **Clipboard and drag and drop:** cut, copy and paste. Drag and drop works
   within a window, between File Manager windows, and with Workbench.
 - **Archives as folders:** ZIP and LHA/LZH archives are browsed like

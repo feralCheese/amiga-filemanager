@@ -32,6 +32,7 @@ struct fm_progress {
 		     const struct fm_entry *src, const struct fm_entry *old);
 	ULONG skipped;     // items left as they were because of a clash
 	int skip_err;      // why the last one was (FM_ERR_EXISTS, _PROT)
+	ULONG comments_lost; // comments the destination would not take
 };
 
 #define FM_CLASH_REPLACE 1
@@ -48,8 +49,9 @@ struct fm_progress {
 int fm_ops_init(void);
 
 // Copy a file or a whole directory tree to dst (the full new path, not
-// the destination directory). Protection bits and dates are preserved (a
-// date the destination refuses is no error). A name
+// the destination directory). Protection bits, dates and comments are
+// preserved (one the destination refuses is no error; refused comments
+// are counted in pr->comments_lost). A name
 // already taken at the destination: see pr->clash (without it, or
 // without pr, FM_ERR_EXISTS rather than overwrite). A replaced file is
 // written under a temporary name first and swapped in only when it is

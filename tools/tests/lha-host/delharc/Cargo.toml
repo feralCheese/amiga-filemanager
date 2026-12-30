@@ -1,0 +1,11 @@
+# Test aid for check-lha-host.py: lists names and comments with delharc, the
+# reference LHA implementation in src-research. Built by build.sh.
+[package]
+name = "delharc_list"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+delharc = { path = "../../../../../../src-research/delharc" }
+
+[workspace]

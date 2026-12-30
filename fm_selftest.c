@@ -30,10 +30,20 @@ extern struct ExecBase *SysBase;
 #define FM_SELFTEST_BITS_LISTING 0
 #define AMIGADOS_DENY_BITS 0x0F // r/w/e/d are stored inverted
 
+#if FM_SELFTEST >= 2
+// Kept, and written to DF0:result.txt at the end (t-dates.ps1 reads it).
+static char out_log[4000];
+static int out_len;
+#endif
+
 static void out(const char *s) {
 	BPTR o = Output();
 	if (o)
 		Write(o, (STRPTR)s, (unsigned long)strlen(s));
+#if FM_SELFTEST >= 2
+	while (*s && out_len < (int)sizeof(out_log))
+		out_log[out_len++] = *s++;
+#endif
 }
 
 static void out_num(ULONG v) {
@@ -791,7 +801,8 @@ void fm_selftest_lz5(void) {
 }
 
 // ---- change keep-file-dates -------------------------------------------------
-// FM_SELFTEST=2 runs only this and exits (tools/tests/t-dates.ps1). Prints
+// (And keep-file-comments.) FM_SELFTEST=2 runs only this and exits
+// (tools/tests/t-dates.ps1). Prints
 // one line per group and every failure. Leaves DF0:src, DF0:Test.zip and
 // DF0:Test.lha for tools/tests/check-pack.py and check-lha-adf.py --dates.
 
@@ -883,6 +894,11 @@ static int odd_claims(const char *p) {
 		;
 	return i == 13 ? 100 : 0;
 }
+static int odd_set_comment(const char *path, const char *text) {
+	(void)path;
+	(void)text;
+	return FM_ERR_NOTSUP;
+}
 static int odd_set_date(const char *path, const struct fm_entry *e) {
 	(void)path;
 	(void)e;
@@ -905,6 +921,136 @@ static void path2(char *b, const char *root, const char *rest) {
 		*b++ = *root++;
 	while ((*b++ = *rest++))
 		;
+}
+
+// ---- comments (change keep-file-comments) ----
+static char c79[FM_MAX_COMMENT]; // the longest AmigaDOS takes
+#define C_FILE "Final version, do not edit"
+#define C_BOX  "drawer note"
+
+static int note(const char *path, const char *text) {
+	return P(path)->set_comment(path, text);
+}
+
+static int has_note(const char *path, const char *text) {
+	char b[FM_MAX_COMMENT];
+	int i = 0;
+	if (P(path)->get_comment(path, b))
+		return 0;
+	while (b[i] && b[i] == text[i])
+		i++;
+	return b[i] == text[i];
+}
+
+// The comments of a copy of DF0:src (see fm_selftest_dates).
+static int src_notes(const char *root) {
+	static const char *const rel[6] = { "", "/f91", "/f94", "/f78", "/sub",
+					    "/sub/f94" };
+	const char *want[6] = { C_BOX, C_FILE, "p", "", c79, "c" };
+	char p[60];
+	int i;
+	for (i = 0; i < 6; i++) {
+		path2(p, root, rel[i]);
+		if (!has_note(p, want[i])) {
+			out(" [");
+			out(p);
+			out("]");
+			return 0;
+		}
+	}
+	return 1;
+}
+
+// SetComment on one file system: lengths, date and bits undisturbed.
+static void cm_system(const char *root) {
+	char f[40], d[40], m[40];
+	int r, k;
+
+	path2(f, root, "cm1");
+	path2(d, root, "cmdir");
+	path2(m, root, "cm2");
+	fm_op_delete(f, 1, 0);
+	fm_op_delete(m, 1, 0);
+	fm_op_delete(d, 1, 0);
+	write_pattern(f, 700, 1);
+	fm_op_mkdir(d);
+	for (k = 0; k < 2; k++) {
+		const char *p = k ? d : f;
+		expect("none", has_note(p, ""), k);
+		seed(p, &d91);
+		r = note(p, "short");
+		expect("short", r == 0 && has_note(p, "short"), r);
+		out(is_day(p, &d91, 0) ? " date kept," : " date CHANGED,");
+		r = note(p, c79);
+		expect("79", r == 0 && has_note(p, c79), r);
+		r = note(p, "");
+		expect("empty", r == 0 && has_note(p, ""), r);
+	}
+	expect("data", verify_pattern(f, 700, 1), 0);
+	fm_ados_set_prot(f, FM_PROT_ALL, 0, FM_PROT_WRITE | FM_PROT_DELETE);
+	r = note(f, "locked");
+	out(r == 0 && has_note(f, "locked") ? " w/d clear: taken,"
+					    : " w/d clear: REFUSED,");
+	expect("bits", !(prot_of(f) & (FM_PROT_WRITE | FM_PROT_DELETE)), 0);
+	fm_ados_set_prot(f, FM_PROT_ALL, FM_PROT_ALL, 0);
+	note(f, c79);
+	r = fm_op_move(f, m, 0); // a rename
+	expect("move", r == 0 && has_note(m, c79), r);
+	fm_op_delete(m, 1, 0);
+	fm_op_delete(d, 1, 0);
+}
+
+static void cm_clash(void) {
+	struct fm_progress pr;
+	int r;
+
+	// Replace: with -> without, without -> with.
+	write_pattern("RAM:dt/n1", 50, 5);
+	write_pattern("RAM:dt/n2", 60, 6);
+	note("RAM:dt/n2", "old one's");
+	t23_clash_pr(&pr, FM_CLASH_REPLACE);
+	r = fm_op_copy("RAM:dt/n1", "RAM:dt/n2", &pr);
+	expect("replace-none", r == 0 && has_note("RAM:dt/n2", "")
+	       && verify_pattern("RAM:dt/n2", 50, 5), r);
+	note("RAM:dt/n1", "new one's");
+	t23_clash_pr(&pr, FM_CLASH_REPLACE);
+	r = fm_op_copy("RAM:dt/n1", "RAM:dt/n2", &pr);
+	expect("replace", r == 0 && has_note("RAM:dt/n2", "new one's")
+	       && pr.comments_lost == 0, r);
+	// A drawer merged into keeps its own.
+	fm_op_mkdir("RAM:dt/m2");
+	note("RAM:dt/m2", "mine");
+	t23_clash_pr(&pr, FM_CLASH_REPLACE);
+	r = fm_op_copy("DF0:src", "RAM:dt/m2", &pr);
+	expect("merge", r == 0 && has_note("RAM:dt/m2", "mine")
+	       && has_note("RAM:dt/m2/f91", C_FILE)
+	       && has_note("RAM:dt/m2/sub", c79), r);
+	// Refused: three files moved, two with comments: 2 counted, no error.
+	memset(&pr, 0, sizeof(pr));
+	fm_op_mkdir("RAM:dt/m3");
+	write_pattern("RAM:dt/m3/a", 50, 1);
+	write_pattern("RAM:dt/m3/b", 50, 2);
+	write_pattern("RAM:dt/m3/c", 50, 3);
+	note("RAM:dt/m3/a", "one");
+	note("RAM:dt/m3/c", "two");
+	r = fm_op_copy("RAM:dt/m3", "RAM:dt/refuse3", &pr);
+	expect("refused", r == 0 && pr.comments_lost == 2
+	       && count_entries("RAM:dt/refuse3") == 3
+	       && has_note("RAM:dt/refuse3/a", ""), (int)pr.comments_lost);
+}
+
+// Fixtures (tools/tests/make-note-fixtures.py) copied out of an archive.
+static void cm_read(const char *arch) {
+	char a[60];
+	int r;
+	fm_op_delete("RAM:dt/fx", 1, 0);
+	path2(a, arch, "box");
+	r = fm_op_copy(a, "RAM:dt/fx", 0);
+	expect(arch, r == 0 && has_note("RAM:dt/fx", C_BOX)
+	       && has_note("RAM:dt/fx/a", C_FILE)
+	       && has_note("RAM:dt/fx/plain", "")
+	       && has_note("RAM:dt/fx/long", c79)
+	       && count_entries("RAM:dt/fx") == 3, r);
 }
 
 // The packet on one file system: a file, a drawer, a protected file; then
@@ -1028,7 +1174,10 @@ static void dt_pack(const char *root, const char *file) {
 	expect("in-sub", is_day(a, &d92, 1), 0);
 	fm_op_delete("RAM:dt/un", 1, 0);
 	path2(a, root, "src");
+	expect("in-notes", src_notes(a), 0);
 	r = fm_op_copy(a, "RAM:dt/un", 0);
+	expect("notes", src_notes("RAM:dt/un"), 0);
+	expect("prot", prot_of("RAM:dt/un/f94") == prot_of("DF0:src/f94"), 0);
 	expect("unpack", r == 0 && is_day("RAM:dt/un", &d91, 1)
 	       && is_day("RAM:dt/un/f91", &d91, 1)
 	       && is_day("RAM:dt/un/f94", &d94, 0)
@@ -1040,6 +1189,7 @@ static void dt_pack(const char *root, const char *file) {
 // A host folder (WinUAE's PC0:), where there is one: the copy works and
 // raises no error whether or not that file system takes dates.
 static void dt_host(void) {
+	struct fm_progress pr;
 	APTR old = fm_sys_quiet();
 	BPTR l = Lock((CONST_STRPTR)"PC0:", ACCESS_READ);
 	int r;
@@ -1049,31 +1199,75 @@ static void dt_host(void) {
 	UnLock(l);
 	dt_group("PC0:");
 	fm_op_delete("PC0:dt-tmp", 1, 0);
-	r = fm_op_copy("DF0:src", "PC0:dt-tmp", 0);
+	memset(&pr, 0, sizeof(pr));
+	r = fm_op_copy("DF0:src", "PC0:dt-tmp", &pr);
 	expect("copy", r == 0 && verify_pattern("PC0:dt-tmp/f91", T23_SIZE, 1), r);
 	out(is_day("PC0:dt-tmp/f91", &d91, 0) ? " file date kept," : " file date NOT kept,");
-	out(is_day("PC0:dt-tmp/sub", &d92, 0) ? " drawer date kept" : " drawer date NOT kept");
+	out(is_day("PC0:dt-tmp/sub", &d92, 0) ? " drawer date kept," : " drawer date NOT kept,");
+	out(src_notes("PC0:dt-tmp") ? " comments kept," : " comments NOT kept,");
+	{
+		char t[FM_MAX_COMMENT];
+		P("PC0:")->get_comment("PC0:dt-tmp/sub", t);
+		out(" 79 characters came back as ");
+		out_num((ULONG)strlen(t));
+		out(",");
+	}
+	out(" lost=");
+	out_num(pr.comments_lost);
 	r = fm_op_delete("PC0:dt-tmp", 1, 0);
 	expect("clean", r == 0, r);
 }
 
-// 20 files of 300 bytes RAM: -> DF0:, in 1/50 s.
-static LONG dt_time(void) {
+// FM_SELFTEST=3 (t-dates.ps1 -Time): what dates and comments cost. 20 files
+// of 300 bytes RAM: -> DF0:, in 1/50 s, on three kinds of copy: neither (a
+// provider that sets no dates), dates, dates and comments. The first copy
+// after a boot is slower whatever it does, so one is thrown away, and the
+// kinds are run forwards and backwards.
+static int timing_claims(const char *p) {
+	static const char a[] = "DF0:t2x";
+	int i;
+	for (i = 0; i < 7 && p[i] == a[i]; i++)
+		;
+	return i == 7 ? 100 : 0;
+}
+
+static void dt_timing(void) {
+	static const UBYTE order[7] = { 1, 0, 1, 2, 2, 1, 0 };
+	static struct fm_provider_ops nodate;
 	struct DateStamp a, b;
-	int r;
-	fm_op_delete("DF0:t20", 1, 0);
-	Delay(150); // let the drive finish and stop
-	DateStamp(&a);
-	r = fm_op_copy("RAM:dt/t20", "DF0:t20", 0);
-	DateStamp(&b);
-	expect("copy20", r == 0, r);
-	return (b.ds_Minute - a.ds_Minute) * 3000 + b.ds_Tick - a.ds_Tick;
+	char n[40];
+	int i, k, r;
+
+	nodate = fm_amigados_ops;
+	nodate.claims = timing_claims;
+	nodate.set_date = 0;
+	fm_provider_register(&nodate);
+	fm_op_mkdir("RAM:dt/t20");
+	for (i = 0; i < 20; i++) {
+		make_name(n, "RAM:dt/t20", 'f', i);
+		write_pattern(n, 300, i);
+	}
+	for (k = 0; k < 7; k++) {
+		const char *to = order[k] ? "DF0:t20" : "DF0:t2x";
+		for (i = 0; i < 20; i++) {
+			make_name(n, "RAM:dt/t20", 'f', i);
+			note(n, order[k] == 2 ? C_FILE : "");
+		}
+		Delay(200); // the drive has finished and stopped
+		DateStamp(&a);
+		r = fm_op_copy("RAM:dt/t20", to, 0);
+		DateStamp(&b);
+		out(k == 0 ? "(warm-up) " : order[k] == 0 ? "neither "
+		    : order[k] == 1 ? "dates " : "dates+comments ");
+		out_num((ULONG)((b.ds_Minute - a.ds_Minute) * 3000 + b.ds_Tick
+				- a.ds_Tick));
+		out(r ? " FAILED\n" : "\n");
+		fm_op_delete(to, 1, 0);
+	}
 }
 
 void fm_selftest_dates(void) {
-	static struct fm_provider_ops plain;
 	struct fm_progress pr;
-	char n[40];
 	int r, i;
 
 	if (!DOSBase || !Output() || !ram_available("dates") || !fm_ops_init())
@@ -1085,12 +1279,24 @@ void fm_selftest_dates(void) {
 	odd_ops.claims = odd_claims;
 	odd_ops.set_date = odd_set_date;
 	odd_ops.stat = odd_stat;
+	odd_ops.set_comment = odd_set_comment;
+	for (i = 0; i < FM_MAX_COMMENT - 1; i++)
+		c79[i] = (char)('0' + i % 10);
 	fm_provider_register(&odd_ops);
 
+#if FM_SELFTEST == 3
+	dt_timing();
+	goto done;
+#endif
 	dt_group("packet RAM:");
 	dt_packet("RAM:");
 	dt_group("packet DF0:");
 	dt_packet("DF0:");
+
+	dt_group("comments RAM:");
+	cm_system("RAM:");
+	dt_group("comments DF0:");
+	cm_system("DF0:");
 
 	// The tree the copies start from.
 	dt_group("copy");
@@ -1100,6 +1306,11 @@ void fm_selftest_dates(void) {
 	write_pattern("DF0:src/f94", 300, 2);
 	write_pattern("DF0:src/f78", 300, 3);
 	write_pattern("DF0:src/sub/f94", 300, 4);
+	note("DF0:src", C_BOX);
+	note("DF0:src/f91", C_FILE);
+	note("DF0:src/f94", "p");
+	note("DF0:src/sub", c79);
+	note("DF0:src/sub/f94", "c");
 	seed("DF0:src/f91", &d91);
 	seed("DF0:src/f94", &d94);
 	seed("DF0:src/f78", &d78);
@@ -1117,6 +1328,8 @@ void fm_selftest_dates(void) {
 	       && is_day("RAM:dt/c/f91", &d91, 0)
 	       && is_day("RAM:dt/c/f78", &d78, 0)
 	       && is_day("RAM:dt/c/sub/f94", &d94, 0), r);
+	expect("comments", src_notes("RAM:dt/c") && src_notes("DF0:src")
+	       && has_note("RAM:dt/f91", C_FILE), 0);
 	expect("protected", is_day("RAM:dt/c/f94", &d94, 0)
 	       && prot_of("RAM:dt/c/f94") == prot_of("DF0:src/f94"), 0);
 	write_pattern("RAM:dt/o", 50, 5); // replace a newer file
@@ -1127,6 +1340,7 @@ void fm_selftest_dates(void) {
 	fm_op_delete("DF0:mv", 1, 0);
 	r = fm_op_move("RAM:dt/c", "DF0:mv", 0); // f94 has no d bit: stays
 	fm_ados_set_prot("RAM:dt/c/f94", FM_PROT_DELETE, FM_PROT_DELETE, 0);
+	expect("xvol-notes", src_notes("DF0:mv"), 0);
 	expect("xvol-tree", is_day("DF0:mv", &d91, 0)
 	       && is_day("DF0:mv/sub", &d92, 0), r);
 	fm_op_delete("DF0:mv", 1, 0);
@@ -1151,6 +1365,13 @@ void fm_selftest_dates(void) {
 	r = fm_op_copy("RAM:dt/nodate", "RAM:dt/nd2", 0);
 	expect("no-date", r == 0 && is_now("RAM:dt/nd2"), r);
 
+	dt_group("clashes");
+	cm_clash();
+	dt_group("read comments");
+	cm_read("DF0:Notes/amiga.lha/");
+	cm_read("DF0:Notes/x3f.lha/");
+	cm_read("DF0:Notes/x71.lha/");
+	cm_read("DF0:Notes/notes.zip/");
 	dt_group("extract");
 	dt_extract("DF0:ZipTest/amiga.zip/");
 	dt_extract("DF0:LhaTest/lh5.lha/");
@@ -1161,32 +1382,21 @@ void fm_selftest_dates(void) {
 
 	dt_host();
 
-	// What setting the dates costs on this DF0:, both in one run: the
-	// same copy through a provider without set_date.
-	dt_group("time");
-	fm_op_mkdir("RAM:dt/t20");
-	for (i = 0; i < 20; i++) {
-		make_name(n, "RAM:dt/t20", 'f', i);
-		write_pattern(n, 300, i);
-	}
-	{
-		LONG with = dt_time(), without;
-		plain = fm_amigados_ops;
-		plain.set_date = 0;
-		plain.claims = 0;
-		fm_provider_replace(&fm_amigados_ops, &plain);
-		without = dt_time();
-		fm_provider_replace(&plain, &fm_amigados_ops);
-		out(" 20 files with ");
-		out_num((ULONG)with);
-		out(", without ");
-		out_num((ULONG)without);
-		out(" (1/50 s)");
-	}
-	fm_op_delete("DF0:t20", 1, 0);
 	dt_group(0);
+#if FM_SELFTEST == 3
+done:
+#endif
 	fm_op_delete("RAM:dt", 1, 0);
 	out(dt_bad ? "dates: FAIL " : "dates: ALL PASS ");
 	out_num((ULONG)dt_n);
-	out(" checks\n");
+	out(" checks\nEND\n");
+#if FM_SELFTEST >= 2
+	{
+		BPTR fh = Open((CONST_STRPTR)"DF0:result.txt", MODE_NEWFILE);
+		if (fh) {
+			Write(fh, out_log, out_len);
+			Close(fh);
+		}
+	}
+#endif
 }

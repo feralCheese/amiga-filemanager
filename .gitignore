@@ -16,3 +16,6 @@ tools/wbrun/*.o
 # Python
 __pycache__/
 *.pyc
+
+# Rust build of the comment lister
+tools/tests/lha-host/delharc/target/
