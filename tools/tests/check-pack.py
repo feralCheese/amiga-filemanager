@@ -6,9 +6,13 @@ source file of the same path on the floppy (bytes and protection bits).
 With --extracted DIR also compares the archive's files with DIR/<path> on
 the floppy (the round trip back out of the archive).
 
-Run: python -I check-pack.py [Test.zip] [--extracted ZipTest]
+Each entry's date, in the central directory and in its local header, must be
+its source's (change keep-file-dates): 2-second steps, 1980 at the earliest.
+
+Run: python -I check-pack.py [Test.zip] [--extracted ZipTest] [--adf IMAGE]
 Exit code 1 on any mismatch.
 """
+import datetime
 import io
 import os
 import struct
@@ -17,6 +21,9 @@ import zipfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ADF = os.path.join(HERE, '..', '..', '..', 'winuae', 'filemanager.adf')
+if '--adf' in sys.argv:
+    ADF = sys.argv.pop(sys.argv.index('--adf') + 1)
+    sys.argv.remove('--adf')
 d = open(ADF, 'rb').read()
 
 
@@ -63,6 +70,21 @@ def amiga_prot(n):
     return (lng(blk(n), 320) ^ 0x0F) & 0xFF
 
 
+def amiga_date(n):
+    # DateStamp of the header block, as a ZIP can store it.
+    b = blk(n)
+    t = datetime.datetime(1978, 1, 1) + datetime.timedelta(
+        days=lng(b, 420), minutes=lng(b, 424), seconds=lng(b, 428) // 50)
+    t = max(t, datetime.datetime(1980, 1, 1))
+    return (t.year, t.month, t.day, t.hour, t.minute, t.second & ~1)
+
+
+def local_date(data, off):
+    t, dd = struct.unpack('<HH', data[off + 10:off + 14])
+    return (1980 + (dd >> 9), dd >> 5 & 15, dd & 31, t >> 11, t >> 5 & 63,
+            (t & 31) * 2)
+
+
 def main():
     args = sys.argv[1:]
     name = next((a for a in args if not a.startswith('--')), 'Test.zip')
@@ -73,7 +95,8 @@ def main():
     if n is None:
         print('BAD', name, 'not on the floppy')
         return 1
-    z = zipfile.ZipFile(io.BytesIO(content(n)))
+    data = content(n)
+    z = zipfile.ZipFile(io.BytesIO(data))
     bad = 0
     first = z.testzip()
     print('OK ' if first is None else 'BAD', 'zipfile.testzip()', first or '')
@@ -87,6 +110,11 @@ def main():
             bad += 1
             continue
         ok = host == 1 and prot == amiga_prot(src)
+        when = amiga_date(src)
+        line += ' %04d-%02d-%02d %02d:%02d:%02d' % zi.date_time
+        if not (zi.date_time == when == local_date(data, zi.header_offset)):
+            line += ' DATE, source %r' % (when,)
+            ok = False
         if not zi.is_dir():
             ok = ok and z.read(zi) == content(src)
             if extracted:

@@ -29,6 +29,7 @@ int fm_ados_rename(const char *oldpath, const char *newpath);
 int fm_ados_mkdir(const char *path);
 int fm_ados_set_prot(const char *path, ULONG mask, ULONG setbits,
 		     ULONG clearbits);
+int fm_ados_set_date(const char *path, const struct fm_entry *e);
 
 int fm_ados_volinfo(const char *path, ULONG *free_kb, ULONG *total_kb);
 

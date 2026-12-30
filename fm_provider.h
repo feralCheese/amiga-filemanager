@@ -91,6 +91,8 @@ struct fm_entry {
 	UBYTE  hour;              // 0-23
 	UBYTE  minute;            // 0-59
 	UBYTE  is_dir;            // convenience mirror of type == FM_TYPE_DIR
+	UBYTE  second;            // 0-59 (change keep-file-dates); 0 in an
+	                          // entry rebuilt from the pane's cache
 };
 
 // Open file/stream handle (opaque to callers).
@@ -149,6 +151,11 @@ struct fm_provider_ops {
 	int (*rename)(const char *oldpath, const char *newpath);
 	int (*mkdir)(const char *path);
 	int (*set_prot)(const char *path, ULONG mask, ULONG setbits, ULONG clearbits);
+	// Optional (may be NULL): give path the date and time in e (its other
+	// fields are ignored; the caller has checked fm_date_usable()). A date
+	// the target cannot store becomes the nearest one it can. Returns 0
+	// or FM_ERR_*; no requester (change keep-file-dates).
+	int (*set_date)(const char *path, const struct fm_entry *e);
 
 	// Optional (may be NULL): free and total space, in KB, of the volume
 	// holding path - for the status bar. Returns 0 or FM_ERR_*.
@@ -209,11 +216,22 @@ struct fm_root {
 	UBYTE state;            // FM_DISK_*
 };
 
+// 1 if e holds a real date and time (an archive entry may store none, or
+// nonsense).
+int fm_date_usable(const struct fm_entry *e);
+// e's date and time as MS-DOS stores them in ZIP and LHA headers (date in
+// the high word, 2-second steps). Years outside 1980-2107 become the
+// nearest end of that range.
+ULONG fm_dos_stamp(const struct fm_entry *e);
+
 // --- Registry: locations are routed to providers by their claims() score;
 // the provider registered with claims == NULL takes everything else.
 // Registered once at startup into a fixed table (FM_MAX_PROVIDERS).
 #define FM_MAX_PROVIDERS 4
 void fm_provider_register(const struct fm_provider_ops *ops);
+// Test builds: put with in the place of was (the self-test's timing).
+void fm_provider_replace(const struct fm_provider_ops *was,
+			 const struct fm_provider_ops *with);
 // Returns the provider with the highest claims() score, else the default.
 const struct fm_provider_ops *fm_provider_for_path(const char *path);
 // Iterate all registered providers (index 0..n-1); returns count.

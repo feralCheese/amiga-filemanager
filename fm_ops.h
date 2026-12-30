@@ -48,7 +48,8 @@ struct fm_progress {
 int fm_ops_init(void);
 
 // Copy a file or a whole directory tree to dst (the full new path, not
-// the destination directory). Protection bits are preserved. A name
+// the destination directory). Protection bits and dates are preserved (a
+// date the destination refuses is no error). A name
 // already taken at the destination: see pr->clash (without it, or
 // without pr, FM_ERR_EXISTS rather than overwrite). A replaced file is
 // written under a temporary name first and swapped in only when it is

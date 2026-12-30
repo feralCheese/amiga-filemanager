@@ -396,6 +396,11 @@ LONG fm_doslist_packet(struct MsgPort *port, LONG type, LONG arg1,
 
 LONG fm_doslist_packet2(struct MsgPort *port, LONG type, LONG arg1,
 			LONG arg2, LONG *res2) {
+	return fm_doslist_packet4(port, type, arg1, arg2, 0, 0, res2);
+}
+
+LONG fm_doslist_packet4(struct MsgPort *port, LONG type, LONG arg1,
+			LONG arg2, LONG arg3, LONG arg4, LONG *res2) {
 	static struct StandardPacket sp __attribute__((aligned(4)));
 	struct Process *me = (struct Process *)FindTask(0);
 	struct MsgPort *reply = &me->pr_MsgPort;
@@ -415,6 +420,8 @@ LONG fm_doslist_packet2(struct MsgPort *port, LONG type, LONG arg1,
 	sp.sp_Pkt.dp_Type = type;
 	sp.sp_Pkt.dp_Arg1 = arg1;
 	sp.sp_Pkt.dp_Arg2 = arg2;
+	sp.sp_Pkt.dp_Arg3 = arg3;
+	sp.sp_Pkt.dp_Arg4 = arg4;
 	PutMsg(port, &sp.sp_Msg);
 	WaitPort(reply);
 	GetMsg(reply);

@@ -98,6 +98,9 @@ LONG fm_doslist_packet(struct MsgPort *port, LONG type, LONG arg1,
 // The same with a second argument (ACTION_FORMAT: name and DOS type).
 LONG fm_doslist_packet2(struct MsgPort *port, LONG type, LONG arg1,
 			LONG arg2, LONG *res2);
+// With all four arguments (ACTION_SET_DATE: 0, lock, name, DateStamp).
+LONG fm_doslist_packet4(struct MsgPort *port, LONG type, LONG arg1,
+			LONG arg2, LONG arg3, LONG arg4, LONG *res2);
 
 // Test builds (FM_REPORT): one line per device node with what it reports
 // (device, unit, DosType, handler) and the kind chosen.

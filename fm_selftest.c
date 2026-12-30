@@ -789,3 +789,404 @@ void fm_selftest_lz5(void) {
 	out(ok ? "lz5.truncated: ok\n" : "lz5.truncated: FAIL\n");
 	out(bad ? "lz5.codec: FAIL\n" : "lz5.codec: PASS\n");
 }
+
+// ---- change keep-file-dates -------------------------------------------------
+// FM_SELFTEST=2 runs only this and exits (tools/tests/t-dates.ps1). Prints
+// one line per group and every failure. Leaves DF0:src, DF0:Test.zip and
+// DF0:Test.lha for tools/tests/check-pack.py and check-lha-adf.py --dates.
+
+struct day { UWORD y; UBYTE mo, d, h, mi, s; };
+
+static void set_day(struct fm_entry *e, const struct day *t) {
+	memset(e, 0, sizeof(*e));
+	e->year = t->y;
+	e->month = t->mo;
+	e->day = t->d;
+	e->hour = t->h;
+	e->minute = t->mi;
+	e->second = t->s;
+}
+
+// What the file system itself holds, not through fm_amigados's conversion.
+static int raw_stamp(const char *path, struct DateStamp *ds) {
+	static struct FileInfoBlock fib __attribute__((aligned(4)));
+	BPTR l = Lock((CONST_STRPTR)path, ACCESS_READ);
+	int ok = l && Examine(l, &fib);
+	if (l)
+		UnLock(l);
+	*ds = fib.fib_Date;
+	return ok;
+}
+
+static int seed(const char *path, const struct day *t) {
+	struct fm_entry e;
+	set_day(&e, t);
+	return P(path)->set_date(path, &e);
+}
+
+// The date of path is t; slack 1 = the odd second an archive drops.
+static int is_day(const char *path, const struct day *t, int slack) {
+	struct fm_entry e;
+	return P(path)->stat(path, &e) == 0 && e.year == t->y
+	       && e.month == t->mo && e.day == t->d && e.hour == t->h
+	       && e.minute == t->mi
+	       && (e.second == t->s || (slack && e.second == (t->s & ~1)));
+}
+
+// Written within the last two minutes, by the file system's own date.
+static int is_now(const char *path) {
+	struct DateStamp a, n;
+	DateStamp(&n);
+	return raw_stamp(path, &a)
+	       && (n.ds_Days - a.ds_Days) * 1440 + n.ds_Minute - a.ds_Minute <= 2
+	       && (n.ds_Days - a.ds_Days) * 1440 + n.ds_Minute >= a.ds_Minute;
+}
+
+// Quiet unless it fails.
+static int dt_n, dt_bad;
+static void expect(const char *what, int ok, int err) {
+	dt_n++;
+	if (!ok) {
+		dt_bad++;
+		check(what, 0, err);
+	}
+}
+static void dt_group(const char *name) {
+	static int n0, bad0;
+	static const char *cur;
+	if (cur) {
+		out(dt_bad == bad0 ? " PASS " : " FAIL ");
+		out_num((ULONG)(dt_n - n0));
+		out(" checks\n");
+	}
+	cur = name;
+	n0 = dt_n;
+	bad0 = dt_bad;
+	if (name) {
+		out("dates ");
+		out(name);
+		out(":");
+	}
+}
+
+// "RAM:dt/refuse..." cannot set dates, "RAM:dt/nodate..." knows none: the
+// AmigaDOS provider with one thing changed.
+static struct fm_provider_ops odd_ops;
+static int odd_claims(const char *p) {
+	static const char a[] = "RAM:dt/refuse", b[] = "RAM:dt/nodate";
+	int i;
+	for (i = 0; i < 13 && p[i] == a[i]; i++)
+		;
+	if (i == 13)
+		return 100;
+	for (i = 0; i < 13 && p[i] == b[i]; i++)
+		;
+	return i == 13 ? 100 : 0;
+}
+static int odd_set_date(const char *path, const struct fm_entry *e) {
+	(void)path;
+	(void)e;
+	return FM_ERR_NOTSUP;
+}
+static int odd_stat(const char *path, struct fm_entry *e) {
+	int r = fm_ados_stat(path, e);
+	if (path[7] == 'n')
+		e->year = e->month = e->day = 0;
+	return r;
+}
+
+static const struct day d91 = { 1991, 3, 12, 14, 5, 31 };
+static const struct day d94 = { 1994, 11, 2, 23, 59, 58 };
+static const struct day d92 = { 1992, 2, 29, 0, 0, 1 };
+static const struct day d78 = { 1978, 1, 1, 0, 3, 7 };
+
+static void path2(char *b, const char *root, const char *rest) {
+	while (*root)
+		*b++ = *root++;
+	while ((*b++ = *rest++))
+		;
+}
+
+// The packet on one file system: a file, a drawer, a protected file; then
+// moves within the volume.
+static void dt_packet(const char *root) {
+	static const struct { struct day t; LONG days, min, tick; } conv[] = {
+		{ { 1978, 1, 1, 0, 0, 0 }, 0, 0, 0 },
+		{ { 1991, 3, 12, 14, 5, 31 }, 4818, 845, 1550 },
+		{ { 1992, 2, 29, 23, 59, 59 }, 5172, 1439, 2950 },
+		{ { 1999, 12, 31, 12, 0, 0 }, 8034, 720, 0 },
+		{ { 2000, 1, 1, 0, 0, 30 }, 8035, 0, 1500 },
+		{ { 2000, 3, 1, 1, 1, 1 }, 8095, 61, 50 },
+		{ { 1975, 6, 15, 10, 10, 10 }, 0, 0, 0 }, // before AmigaDOS
+	};
+	char f[40], d[40], m[40], in[40];
+	struct DateStamp ds = { 0, 0, 0 };
+	ULONG prot;
+	int i, r;
+
+	path2(f, root, "dt1");
+	path2(d, root, "dtdir");
+	path2(in, root, "dtdir/x");
+	path2(m, root, "dtdir2");
+	fm_op_delete(m, 1, 0);
+	fm_op_delete(d, 1, 0);
+	fm_op_delete(f, 1, 0);
+	r = write_pattern(f, 700, 1);
+	expect("write", r == 0, r);
+	for (i = 0; i < (int)(sizeof(conv) / sizeof(conv[0])); i++) {
+		r = seed(f, &conv[i].t);
+		expect("set", r == 0, r ? (int)fm_ados_last_error() : 0);
+		expect("raw", raw_stamp(f, &ds) && ds.ds_Days == conv[i].days
+		       && ds.ds_Minute == conv[i].min
+		       && ds.ds_Tick == conv[i].tick, (int)ds.ds_Days);
+		if (i < 6)
+			expect("back", is_day(f, &conv[i].t, 0), i);
+	}
+	expect("data", verify_pattern(f, 700, 1), 0);
+	// Clear w and d, set s p a h: the date is accepted, the bits stay.
+	fm_ados_set_prot(f, FM_PROT_ALL, FM_PROT_ALL,
+			 FM_PROT_WRITE | FM_PROT_DELETE);
+	fm_ados_set_prot(f, FM_PROT_WRITE | FM_PROT_DELETE, 0,
+			 FM_PROT_WRITE | FM_PROT_DELETE);
+	prot = prot_of(f);
+	r = seed(f, &d91);
+	expect("protected", r == 0 && is_day(f, &d91, 0), r);
+	expect("bits-kept", prot_of(f) == prot
+	       && !(prot & (FM_PROT_WRITE | FM_PROT_DELETE)), (int)prot);
+	fm_ados_set_prot(f, FM_PROT_ALL, FM_PROT_ALL, 0);
+	expect("prot-keeps-date", is_day(f, &d91, 0), 0);
+	// A drawer, and a file in it.
+	fm_op_mkdir(d);
+	write_pattern(in, 10, 2);
+	r = seed(in, &d92);
+	expect("inner", r == 0 && is_day(in, &d92, 0), r);
+	r = seed(d, &d94);
+	expect("drawer", r == 0 && is_day(d, &d94, 0), r);
+	// A move within the volume is a rename.
+	r = fm_op_move(d, m, 0);
+	expect("move-drawer", r == 0 && is_day(m, &d94, 0), r);
+	path2(in, root, "dtdir2/y");
+	r = fm_op_move(f, in, 0);
+	expect("move-file", r == 0 && is_day(in, &d91, 0), r);
+	fm_op_delete(m, 1, 0);
+}
+
+// Copy dir's entries out of an archive on DF0: the dates are the listing's.
+static void dt_extract(const char *arch) {
+	struct fm_file *d = P(arch)->opendir(arch);
+	struct fm_entry e;
+	int r, n = 0;
+
+	expect("open", d != 0, 0);
+	if (!d)
+		return;
+	while (n < 4 && P(arch)->readdir(d, &e) > 0) {
+		char s[FM_MAX_PATH];
+		struct day t;
+		if (e.is_dir)
+			continue;
+		n++;
+		t.y = e.year;
+		t.mo = e.month;
+		t.d = e.day;
+		t.h = e.hour;
+		t.mi = e.minute;
+		t.s = e.second;
+		fm_path_join(s, arch, (const char *)e.name);
+		fm_op_delete("RAM:dt/x", 1, 0);
+		r = fm_op_copy(s, "RAM:dt/x", 0);
+		expect("extract", r == 0 && t.y >= 1980 && t.mo
+		       && is_day("RAM:dt/x", &t, 0), r);
+	}
+	P(arch)->closedir(d);
+	expect("entries", n > 0, n);
+}
+
+static void dt_pack(const char *root, const char *file) {
+	static const struct day d80 = { 1980, 1, 1, 0, 0, 0 };
+	char a[60];
+	int r;
+
+	fm_op_delete(file, 1, 0);
+	r = fm_op_mkdir(root);
+	path2(a, root, "src");
+	if (!r)
+		r = fm_op_copy("DF0:src", a, 0);
+	expect("pack", r == 0, r);
+	r = fm_op_flush(root);
+	expect("flush", r == 0, r);
+	{
+		ULONG n = 0;
+		r = fm_op_test(root, &n, 0);
+		expect("test", r == 0 && n == 4, r);
+	}
+	path2(a, root, "src/f91");
+	expect("in-91", is_day(a, &d91, 1), 0);
+	path2(a, root, "src/f78");
+	expect("in-78", is_day(a, &d80, 0), 0);
+	path2(a, root, "src/sub");
+	expect("in-sub", is_day(a, &d92, 1), 0);
+	fm_op_delete("RAM:dt/un", 1, 0);
+	path2(a, root, "src");
+	r = fm_op_copy(a, "RAM:dt/un", 0);
+	expect("unpack", r == 0 && is_day("RAM:dt/un", &d91, 1)
+	       && is_day("RAM:dt/un/f91", &d91, 1)
+	       && is_day("RAM:dt/un/f94", &d94, 0)
+	       && is_day("RAM:dt/un/f78", &d80, 0)
+	       && is_day("RAM:dt/un/sub", &d92, 1)
+	       && is_day("RAM:dt/un/sub/f94", &d94, 0), r);
+}
+
+// A host folder (WinUAE's PC0:), where there is one: the copy works and
+// raises no error whether or not that file system takes dates.
+static void dt_host(void) {
+	APTR old = fm_sys_quiet();
+	BPTR l = Lock((CONST_STRPTR)"PC0:", ACCESS_READ);
+	int r;
+	fm_sys_loud(old);
+	if (!l)
+		return;
+	UnLock(l);
+	dt_group("PC0:");
+	fm_op_delete("PC0:dt-tmp", 1, 0);
+	r = fm_op_copy("DF0:src", "PC0:dt-tmp", 0);
+	expect("copy", r == 0 && verify_pattern("PC0:dt-tmp/f91", T23_SIZE, 1), r);
+	out(is_day("PC0:dt-tmp/f91", &d91, 0) ? " file date kept," : " file date NOT kept,");
+	out(is_day("PC0:dt-tmp/sub", &d92, 0) ? " drawer date kept" : " drawer date NOT kept");
+	r = fm_op_delete("PC0:dt-tmp", 1, 0);
+	expect("clean", r == 0, r);
+}
+
+// 20 files of 300 bytes RAM: -> DF0:, in 1/50 s.
+static LONG dt_time(void) {
+	struct DateStamp a, b;
+	int r;
+	fm_op_delete("DF0:t20", 1, 0);
+	Delay(150); // let the drive finish and stop
+	DateStamp(&a);
+	r = fm_op_copy("RAM:dt/t20", "DF0:t20", 0);
+	DateStamp(&b);
+	expect("copy20", r == 0, r);
+	return (b.ds_Minute - a.ds_Minute) * 3000 + b.ds_Tick - a.ds_Tick;
+}
+
+void fm_selftest_dates(void) {
+	static struct fm_provider_ops plain;
+	struct fm_progress pr;
+	char n[40];
+	int r, i;
+
+	if (!DOSBase || !Output() || !ram_available("dates") || !fm_ops_init())
+		return;
+	fm_op_delete("RAM:dt", 1, 0);
+	fm_op_delete("DF0:src", 1, 0);
+	fm_op_mkdir("RAM:dt");
+	odd_ops = fm_amigados_ops;
+	odd_ops.claims = odd_claims;
+	odd_ops.set_date = odd_set_date;
+	odd_ops.stat = odd_stat;
+	fm_provider_register(&odd_ops);
+
+	dt_group("packet RAM:");
+	dt_packet("RAM:");
+	dt_group("packet DF0:");
+	dt_packet("DF0:");
+
+	// The tree the copies start from.
+	dt_group("copy");
+	fm_op_mkdir("DF0:src");
+	fm_op_mkdir("DF0:src/sub");
+	write_pattern("DF0:src/f91", T23_SIZE, 1);
+	write_pattern("DF0:src/f94", 300, 2);
+	write_pattern("DF0:src/f78", 300, 3);
+	write_pattern("DF0:src/sub/f94", 300, 4);
+	seed("DF0:src/f91", &d91);
+	seed("DF0:src/f94", &d94);
+	seed("DF0:src/f78", &d78);
+	seed("DF0:src/sub/f94", &d94);
+	seed("DF0:src/sub", &d92);
+	seed("DF0:src", &d91);
+	fm_ados_set_prot("DF0:src/f94", FM_PROT_ALL, FM_PROT_SCRIPT,
+			 FM_PROT_WRITE | FM_PROT_DELETE);
+	r = fm_op_copy("DF0:src/f91", "RAM:dt/f91", 0);
+	expect("file", r == 0 && is_day("RAM:dt/f91", &d91, 0)
+	       && is_day("DF0:src/f91", &d91, 0), r);
+	r = fm_op_copy("DF0:src", "RAM:dt/c", 0);
+	expect("tree", r == 0 && is_day("RAM:dt/c", &d91, 0)
+	       && is_day("RAM:dt/c/sub", &d92, 0)
+	       && is_day("RAM:dt/c/f91", &d91, 0)
+	       && is_day("RAM:dt/c/f78", &d78, 0)
+	       && is_day("RAM:dt/c/sub/f94", &d94, 0), r);
+	expect("protected", is_day("RAM:dt/c/f94", &d94, 0)
+	       && prot_of("RAM:dt/c/f94") == prot_of("DF0:src/f94"), 0);
+	write_pattern("RAM:dt/o", 50, 5); // replace a newer file
+	t23_clash_pr(&pr, FM_CLASH_REPLACE);
+	r = fm_op_copy("DF0:src/f91", "RAM:dt/o", &pr);
+	expect("replace", r == 0 && t23_asked == 1 && is_day("RAM:dt/o", &d91, 0)
+	       && verify_pattern("RAM:dt/o", T23_SIZE, 1), r);
+	fm_op_delete("DF0:mv", 1, 0);
+	r = fm_op_move("RAM:dt/c", "DF0:mv", 0); // f94 has no d bit: stays
+	fm_ados_set_prot("RAM:dt/c/f94", FM_PROT_DELETE, FM_PROT_DELETE, 0);
+	expect("xvol-tree", is_day("DF0:mv", &d91, 0)
+	       && is_day("DF0:mv/sub", &d92, 0), r);
+	fm_op_delete("DF0:mv", 1, 0);
+	r = fm_op_move("RAM:dt/f91", "DF0:mv", 0);
+	expect("xvol-file", r == 0 && !exists("RAM:dt/f91")
+	       && is_day("DF0:mv", &d91, 0), r);
+	fm_op_delete("DF0:mv", 1, 0);
+
+	dt_group("exceptions");
+	fm_op_mkdir("RAM:dt/mg");
+	seed("RAM:dt/mg", &d94);
+	t23_clash_pr(&pr, FM_CLASH_REPLACE);
+	r = fm_op_copy("DF0:src", "RAM:dt/mg", &pr);
+	expect("merged", r == 0 && !is_day("RAM:dt/mg", &d91, 0)
+	       && is_day("RAM:dt/mg/f91", &d91, 0)
+	       && is_day("RAM:dt/mg/sub", &d92, 0), r);
+	r = fm_op_copy("DF0:src", "RAM:dt/refuse", 0);
+	expect("refused", r == 0 && is_now("RAM:dt/refuse/f91")
+	       && verify_pattern("RAM:dt/refuse/f91", T23_SIZE, 1)
+	       && prot_of("RAM:dt/refuse/f94") == prot_of("DF0:src/f94"), r);
+	write_pattern("RAM:dt/nodate", 40, 6);
+	r = fm_op_copy("RAM:dt/nodate", "RAM:dt/nd2", 0);
+	expect("no-date", r == 0 && is_now("RAM:dt/nd2"), r);
+
+	dt_group("extract");
+	dt_extract("DF0:ZipTest/amiga.zip/");
+	dt_extract("DF0:LhaTest/lh5.lha/");
+	dt_group("pack ZIP");
+	dt_pack("DF0:Test.zip/", "DF0:Test.zip");
+	dt_group("pack LHA");
+	dt_pack("DF0:Test.lha/", "DF0:Test.lha");
+
+	dt_host();
+
+	// What setting the dates costs on this DF0:, both in one run: the
+	// same copy through a provider without set_date.
+	dt_group("time");
+	fm_op_mkdir("RAM:dt/t20");
+	for (i = 0; i < 20; i++) {
+		make_name(n, "RAM:dt/t20", 'f', i);
+		write_pattern(n, 300, i);
+	}
+	{
+		LONG with = dt_time(), without;
+		plain = fm_amigados_ops;
+		plain.set_date = 0;
+		plain.claims = 0;
+		fm_provider_replace(&fm_amigados_ops, &plain);
+		without = dt_time();
+		fm_provider_replace(&plain, &fm_amigados_ops);
+		out(" 20 files with ");
+		out_num((ULONG)with);
+		out(", without ");
+		out_num((ULONG)without);
+		out(" (1/50 s)");
+	}
+	fm_op_delete("DF0:t20", 1, 0);
+	dt_group(0);
+	fm_op_delete("RAM:dt", 1, 0);
+	out(dt_bad ? "dates: FAIL " : "dates: ALL PASS ");
+	out_num((ULONG)dt_n);
+	out(" checks\n");
+}

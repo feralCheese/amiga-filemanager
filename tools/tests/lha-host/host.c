@@ -313,10 +313,10 @@ static void walk(const char *loc, const char *rel, int mode) {
 			 e.name);
 		prot_str(e.prot, pr);
 		if (mode == 0)
-			printf("%s%s %lu %lu %s %04u-%02u-%02u %02u:%02u\n", subrel,
+			printf("%s%s %lu %lu %s %04u-%02u-%02u %02u:%02u:%02u\n", subrel,
 			       e.is_dir ? "/" : "", (unsigned long)e.size,
 			       (unsigned long)e.disk_size, pr, e.year, e.month,
-			       e.day, e.hour, e.minute);
+			       e.day, e.hour, e.minute, e.second);
 		if (e.is_dir) {
 			if (outdir) {
 				char hp[1100];
@@ -341,6 +341,54 @@ static ULONG prot_for(const char *name) {
 		h = h * 33 + (UBYTE)*name++;
 	// Always readable, some variety in the rest.
 	return (h & FM_PROT_ALL) | FM_PROT_READ;
+}
+
+// A date for each name (change keep-file-dates): fixed ones at the edges of
+// what LHA can store, a different one for everything else. Prints what the
+// archive must then hold.
+static void date_for(const char *name, struct fm_entry *e) {
+	const char *base = strrchr(name, '/');
+	ULONG h = 5381;
+	const char *p;
+
+	base = base ? base + 1 : name;
+	for (p = name; *p; p++)
+		h = h * 33 + (UBYTE)*p;
+	memset(e, 0, sizeof(*e));
+	e->year = (UWORD)(1980 + h % 57);
+	e->month = (UBYTE)(1 + h / 57 % 12);
+	e->day = (UBYTE)(1 + h / 684 % 28);
+	e->hour = (UBYTE)(4 + h / 19152 % 20); // (no daylight-saving gap)
+	e->minute = (UBYTE)(h / 7 % 60);
+	e->second = (UBYTE)(h / 11 % 60);
+	if (!strcmp(base, "one.txt")) { // an Amiga without a clock
+		e->year = 1978;
+		e->month = e->day = 1;
+	}
+	if (!strcmp(base, "text.txt")) {
+		e->year = 1992;
+		e->month = 2;
+		e->day = 29;
+		e->hour = 23;
+		e->minute = e->second = 59;
+	}
+	if (e->year < 1980)
+		printf("dated %s 1980-01-01 00:00:00\n", name);
+	else
+		printf("dated %s %04u-%02u-%02u %02u:%02u:%02u\n", name, e->year,
+		       e->month, e->day, e->hour, e->minute, e->second & ~1);
+}
+
+static void set_date(const char *loc, const char *rel) {
+	struct fm_entry e;
+	int r;
+
+	date_for(rel, &e);
+	r = fm_lha_ops.set_date(loc, &e);
+	if (r) {
+		printf("SETDATE %s %s\n", rel, errname(r));
+		failures++;
+	}
 }
 
 static int cut_last;
@@ -370,6 +418,7 @@ static int pack_one(const char *arch, const char *src, const char *rel) {
 			pack_one(arch, s2, r2);
 		}
 		closedir(d);
+		set_date(loc, rel); // after the contents, as fm_ops does
 	} else {
 		static UBYTE buf[70000];
 		FILE *in = fopen(src, "rb");
@@ -403,6 +452,7 @@ static int pack_one(const char *arch, const char *src, const char *rel) {
 		r = fm_lha_ops.set_prot(loc, FM_PROT_ALL, prot, ~prot);
 		prot_str(prot, pr);
 		printf("packed %s %s%s%s\n", rel, pr, r ? " SETPROT FAILED " : "", r ? errname(r) : "");
+		set_date(loc, rel);
 		if (cut_last) {
 			// A cancelled copy: the partial entry is removed and the
 			// next entry overwrites it.

@@ -108,6 +108,28 @@ void fm_sys_now(struct fm_entry *e) {
 	days_to_date(ds.ds_Days, e);
 	e->hour = (UBYTE)(ds.ds_Minute / 60);
 	e->minute = (UBYTE)(ds.ds_Minute % 60);
+	e->second = (UBYTE)(ds.ds_Tick / TICKS_PER_SECOND);
+}
+
+// The reverse: a calendar date as a DateStamp. Dates before 1978 become
+// its first moment (change keep-file-dates).
+static void entry_to_stamp(const struct fm_entry *e, struct DateStamp *ds) {
+	static const UWORD before[12] = { 0, 31, 59, 90, 120, 151,
+					  181, 212, 243, 273, 304, 334 };
+	UWORD y;
+	LONG days;
+
+	ds->ds_Days = ds->ds_Minute = ds->ds_Tick = 0;
+	if (e->year < 1978)
+		return;
+	days = before[e->month - 1] + e->day - 1;
+	if (e->month > 2 && (e->year & 3) == 0)
+		days++;
+	for (y = 1978; y < e->year; y++)
+		days += (y & 3) == 0 ? 366 : 365; // valid 1901-2099
+	ds->ds_Days = days;
+	ds->ds_Minute = e->hour * 60 + e->minute;
+	ds->ds_Tick = e->second * TICKS_PER_SECOND;
 }
 
 static void fib_to_entry(const struct FileInfoBlock *fib, struct fm_entry *e) {
@@ -131,6 +153,7 @@ static void fib_to_entry(const struct FileInfoBlock *fib, struct fm_entry *e) {
 	days_to_date(fib->fib_Date.ds_Days, e);
 	e->hour = (UBYTE)(fib->fib_Date.ds_Minute / 60);
 	e->minute = (UBYTE)(fib->fib_Date.ds_Minute % 60);
+	e->second = (UBYTE)(fib->fib_Date.ds_Tick / TICKS_PER_SECOND);
 }
 
 struct fm_file *fm_ados_opendir(const char *path) {
@@ -331,6 +354,44 @@ int fm_ados_set_prot(const char *path, ULONG mask, ULONG setbits,
 	if (!SetProtection((CONST_STRPTR)path,
 			   (LONG)(prot ^ ADOS_INVERTED_BITS)))
 		return fail_ioerr();
+	return 0;
+}
+
+// SetFileDate() needs 2.0; the packet behind it works on every Kickstart
+// (WB1.3's SetDate command uses it). It names the object relative to a
+// lock on its drawer, which also finds the handler behind an assign.
+int fm_ados_set_date(const char *path, const struct fm_entry *e) {
+	static struct DateStamp ds __attribute__((aligned(4)));
+	static UBYTE name[FM_MAX_PATH + 1] __attribute__((aligned(4))); // BSTR
+	char dir[FM_MAX_PATH];
+	int len = (int)strlen(path), cut, i;
+	LONG ok, err = 0;
+	BPTR lock;
+
+	for (cut = len; cut > 0 && path[cut - 1] != '/' && path[cut - 1] != ':';
+	     cut--)
+		;
+	if (!cut || cut == len || len >= FM_MAX_PATH)
+		return fail(FM_ERR_NOTSUP); // no name: a volume
+	name[0] = (UBYTE)(len - cut);
+	for (i = cut; i < len; i++)
+		name[1 + i - cut] = (UBYTE)path[i];
+	i = path[cut - 1] == ':' ? cut : cut - 1; // "Vol:" but "Vol:dir"
+	memcpy(dir, path, (unsigned long)i);
+	dir[i] = 0;
+	entry_to_stamp(e, &ds);
+	lock = Lock((CONST_STRPTR)dir, ACCESS_READ);
+	if (!lock)
+		return fail_ioerr();
+	ok = fm_doslist_packet4(((struct FileLock *)BADDR(lock))->fl_Task,
+				ACTION_SET_DATE, 0, (LONG)lock,
+				(LONG)((ULONG)name >> 2), (LONG)&ds, &err);
+	UnLock(lock);
+	if (!ok) {
+		fail(FM_ERR_IO);
+		last_error = err;
+		return FM_ERR_IO;
+	}
 	return 0;
 }
 
@@ -546,6 +607,7 @@ const struct fm_provider_ops fm_amigados_ops = {
 	.rename = fm_ados_rename,
 	.mkdir = fm_ados_mkdir,
 	.set_prot = fm_ados_set_prot,
+	.set_date = fm_ados_set_date,
 	.volinfo = fm_ados_volinfo,
 	.roots = fm_ados_roots, // mounted volumes from the DosList
 	.empty_drives = fm_ados_empty_drives,

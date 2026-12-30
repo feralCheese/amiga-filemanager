@@ -402,6 +402,9 @@ static void fill(struct fm_entry *e, const struct zent *z, const char *nm,
 		e->day = (UBYTE)(z->date & 31);
 		e->hour = (UBYTE)(z->time >> 11);
 		e->minute = (UBYTE)((z->time >> 5) & 63);
+		e->second = (UBYTE)((z->time & 31) << 1);
+		if (e->second > 59)
+			e->second = 59;
 	}
 }
 
@@ -460,7 +463,7 @@ static struct {
 	ULONG high;           // highest byte written so far
 	ULONG last, prev;     // local header of the last entry (NOPOS: none)
 	UWORD count, nidx;
-	UWORD time, date;     // DOS date/time for every entry
+	UWORD time, date;     // DOS date/time of an entry until set_date()
 	ULONG crc, usize, csize, data; // the entry being written
 	ULONG cur_hash;                // its name hash, indexed on close
 	ULONG idx_hash[ZIDX], idx_off[ZIDX];
@@ -611,8 +614,11 @@ static int ws_begin(const char *arch) {
 	ws.writing = 0;
 	ws.failed = 0;
 	fm_sys_now(&e);
-	ws.date = (UWORD)(((e.year - 1980) << 9) | (e.month << 5) | e.day);
-	ws.time = (UWORD)((e.hour << 11) | (e.minute << 5));
+	{
+		ULONG t = fm_dos_stamp(&e);
+		ws.date = (UWORD)(t >> 16);
+		ws.time = (UWORD)t;
+	}
 	ws.active = 1;
 	memcpy(claim_path, arch, FM_MAX_PATH); // it is a file now
 	claim_ok = 1;
@@ -1157,6 +1163,27 @@ static int zip_set_prot(const char *path, ULONG mask, ULONG setbits,
 	return r ? fail(r) : 0;
 }
 
+// The entry's own date in place of the time of packing; zip_flush() copies
+// it into the central directory.
+static int zip_set_date(const char *path, const struct fm_entry *e) {
+	const char *rel;
+	ULONG off, t = fm_dos_stamp(e);
+	UBYTE b[4];
+	int r;
+
+	if (!in_session(path, &rel))
+		return fail(FM_ERR_NOTSUP);
+	if (!*rel)
+		return 0;
+	off = ws_find(rel);
+	if (off == NOPOS)
+		return fail(FM_ERR_NOTFOUND);
+	wr16(b, t & 0xFFFF);
+	wr16(b + 2, t >> 16);
+	r = ws_put(off + 10, b, 4);
+	return r ? fail(r) : 0;
+}
+
 // Finish the archive being written: central directory + EOCD, close.
 static int zip_flush(const char *path) {
 	const char *rel;
@@ -1246,6 +1273,7 @@ const struct fm_provider_ops fm_zip_ops = {
 	.rename = zip_rename,
 	.mkdir = zip_mkdir,
 	.set_prot = zip_set_prot,
+	.set_date = zip_set_date,
 	.volinfo = 0,
 	.flush = zip_flush,
 };

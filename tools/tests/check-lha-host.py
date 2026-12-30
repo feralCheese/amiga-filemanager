@@ -12,7 +12,8 @@ lha-host/build.sh against:
   3. packing: archives created by fm_lha (-lh5-) from a test tree must
      extract byte-identically with fm_lha itself AND with the delharc
      reference extractor; a cancelled (cut-off) entry must leave a valid
-     archive without it.
+     archive without it. Every entry carries its own date (change
+     keep-file-dates), read back by fm_lha and by lhasa.
 
 Usage: python check-lha-host.py   (builds lhahost.exe first)
 """
@@ -282,6 +283,33 @@ def packing(tmp):
             listed[p[0]] = p[3]
     check(packed and all(listed.get(k) == v for k, v in packed.items()),
           "protection bits round-trip (%d files)" % len(packed))
+    # Dates: what the harness set, in fm_lha's listing and in lhasa's.
+    dated, own = {}, {}
+    for l in run(["pack", "new3.lha", "src"], work)[1].splitlines():
+        if l.startswith("dated "):
+            p = l.split()
+            dated[p[1]] = p[2] + " " + p[3]
+    for l in run(["list", "new3.lha"], work)[1].splitlines():
+        p = l.split()
+        if len(p) == 6:
+            own[p[0].rstrip("/")] = p[4] + " " + p[5]
+    check(len(dated) == len(files) + 4 and own == dated
+          and dated["src/one.txt"] == "1980-01-01 00:00:00"
+          and dated["src/text.txt"] == "1992-02-29 23:59:58",
+          "each file's and drawer's own date (%d entries)" % len(dated))
+    if os.path.exists(LHASA):
+        r = subprocess.run([LHASA, os.path.join(work, "new3.lha"), "-l"],
+                           capture_output=True, text=True)
+        ref = {}
+        for l in r.stdout.splitlines():
+            nm, _, when = l.partition("\t")
+            ref[nm.rstrip("/")] = when
+        check(ref == dated, "lhasa (reference) reads the same dates")
+        if ref != dated:
+            print({k: (v, ref.get(k)) for k, v in dated.items()
+                   if ref.get(k) != v})
+    else:
+        check(False, "lhasa missing: %s" % LHASA)
     if os.path.exists(DELHARC):
         rd = os.path.join(work, "ref")
         os.makedirs(rd)

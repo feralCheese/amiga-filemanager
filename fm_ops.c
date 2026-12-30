@@ -214,6 +214,15 @@ static int copy_file(const struct fm_entry *se, struct fm_progress *pr) {
 	return copy_data(se, pr);
 }
 
+// Give the new object dst_buf the date of its original. Last of all: for a
+// drawer, after its contents. The result is ignored: a good copy does not
+// fail over its date (change keep-file-dates).
+static void keep_date(const struct fm_provider_ops *pd,
+		      const struct fm_entry *se) {
+	if (pd->set_date && fm_date_usable(se))
+		pd->set_date(dst_buf, se);
+}
+
 // Copy the file's data src_buf -> dst_buf (a new name). On any failure or
 // cancel the partial destination is removed.
 static int copy_data(const struct fm_entry *se, struct fm_progress *pr) {
@@ -271,6 +280,7 @@ static int copy_data(const struct fm_entry *se, struct fm_progress *pr) {
 	err = pd->set_prot(dst_buf, ~0UL, se->prot, ~se->prot);
 	if (err)
 		return fail_at(dst_buf, err);
+	keep_date(pd, se);
 	if (pr) {
 		pr->items_done++;
 		if (notify(pr))
@@ -335,6 +345,7 @@ static int copy_tree(struct fm_progress *pr) {
 		err = pd->set_prot(dst_buf, ~0UL, se.prot, ~se.prot);
 		if (err)
 			return fail_at(dst_buf, err);
+		keep_date(pd, &se);
 	}
 	if (pr)
 		pr->items_done++;

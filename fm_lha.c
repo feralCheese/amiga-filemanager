@@ -87,7 +87,7 @@ struct lent {
 	ULONG next;             // offset of the next header
 	UWORD crc;              // CRC-16 of the data
 	UWORD year;
-	UBYTE month, day, hour, minute;
+	UBYTE month, day, hour, minute, second;
 	UBYTE kind, is_dir, multi;
 	UBYTE ringbits, offbits; // K_LZ5
 	UBYTE larc;              // K_LZS: 1 = -lz5-
@@ -359,6 +359,9 @@ static void dos_date(ULONG raw, struct lent *z) {
 	z->day = (UBYTE)((raw >> 16) & 31);
 	z->hour = (UBYTE)((raw >> 11) & 31);
 	z->minute = (UBYTE)((raw >> 5) & 63);
+	z->second = (UBYTE)((raw & 31) << 1);
+	if (z->second > 59)
+		z->second = 59;
 }
 
 // Unix time (level 2/3, extended header 0x54); shown as UTC.
@@ -370,6 +373,7 @@ static void unix_date(ULONG t, struct lent *z) {
 		return;
 	z->hour = (UBYTE)(rem / 3600);
 	z->minute = (UBYTE)(rem / 60 % 60);
+	z->second = (UBYTE)(rem % 60);
 	days += 719468; // civil_from_days (H. Hinnant)
 	era = days / 146097;
 	doe = days - era * 146097;
@@ -783,6 +787,7 @@ static void fill(struct fm_entry *e, const struct lent *z, const char *nm,
 	e->day = z->day;
 	e->hour = z->hour;
 	e->minute = z->minute;
+	e->second = z->second;
 }
 
 // Scan the archive for rel ("a/b" or "a/b/"). 1 = file (z filled),
@@ -839,7 +844,7 @@ static struct {
 	ULONG high;           // highest byte written so far
 	ULONG last, prev;     // header of the last entry (NOPOS: none)
 	UWORD count, nidx;
-	ULONG dostime;        // MS-DOS date/time for every entry
+	ULONG dostime;        // MS-DOS date/time of an entry until set_date()
 	UWORD crc;            // the entry being written
 	ULONG usize, csize, data;
 	ULONG cur_hash;       // its name hash, indexed on close
@@ -980,9 +985,7 @@ static int ws_begin(const char *arch) {
 	ws.writing = 0;
 	ws.failed = 0;
 	fm_sys_now(&e);
-	ws.dostime = ((ULONG)(e.year - 1980) << 25) | ((ULONG)e.month << 21)
-		     | ((ULONG)e.day << 16) | ((ULONG)e.hour << 11)
-		     | ((ULONG)e.minute << 5);
+	ws.dostime = fm_dos_stamp(&e);
 	ws.active = 1;
 	memcpy(claim_path, arch, FM_MAX_PATH); // it is a file now
 	claim_ok = 1;
@@ -1581,6 +1584,28 @@ static int lha_set_prot(const char *path, ULONG mask, ULONG setbits,
 	return r ? fail(r) : 0;
 }
 
+// The entry's own date in place of the time of packing.
+static int lha_set_date(const char *path, const struct fm_entry *e) {
+	const char *rel;
+	ULONG off;
+	int r;
+
+	if (!in_session(path, &rel))
+		return fail(FM_ERR_NOTSUP);
+	if (!*rel)
+		return 0;
+	off = ws_find(rel);
+	if (off == NOPOS)
+		return fail(FM_ERR_NOTFOUND);
+	r = ws_base(off);
+	if (r)
+		return fail(r);
+	wr32(whdr + 15, fm_dos_stamp(e));
+	header_sum(whdr);
+	r = ws_put(off, whdr, (ULONG)whdr[0] + 2);
+	return r ? fail(r) : 0;
+}
+
 // Finish the archive being written: the end-of-archive byte, close.
 static int lha_flush(const char *path) {
 	const char *rel;
@@ -1625,6 +1650,7 @@ const struct fm_provider_ops fm_lha_ops = {
 	.rename = lha_rename,
 	.mkdir = lha_mkdir,
 	.set_prot = lha_set_prot,
+	.set_date = lha_set_date,
 	.volinfo = 0,
 	.flush = lha_flush,
 };

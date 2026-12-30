@@ -16,3 +16,7 @@ void fm_selftest_lha_route(void);
 // Change lha-provider task 2.1: LZ5/LZHUF codec (fm_lz5) against an
 // embedded raw -lh5- stream (lhasa test vector). Needs no files.
 void fm_selftest_lz5(void);
+
+// Change keep-file-dates: dates set, copied, moved, packed and extracted, on
+// RAM: and DF0:, and what they cost in time. Writes to DF0:.
+void fm_selftest_dates(void);

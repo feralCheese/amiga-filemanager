@@ -347,7 +347,14 @@ static int fm_main(void) {
 	fm_doslist_report_console();
 	fm_doslist_report_drives();
 #endif
-#if FM_SELFTEST
+#if FM_SELFTEST == 2
+	// Only the date checks, then exit (tools/tests/t-dates.ps1).
+	fm_selftest_dates();
+	fm_pool_free();
+	if (DOSBase)
+		CloseLibrary((struct Library *)DOSBase);
+	return 0;
+#elif FM_SELFTEST
 	// Provider self-tests printed to the CLI (need RAM:, see fm_selftest.c):
 	// task 2.2 streamed listing, task 2.3 file operations.
 	fm_selftest_task22();

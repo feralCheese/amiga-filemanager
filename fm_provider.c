@@ -10,6 +10,14 @@ void fm_provider_register(const struct fm_provider_ops *ops) {
 		providers[provider_count++] = ops;
 }
 
+void fm_provider_replace(const struct fm_provider_ops *was,
+			 const struct fm_provider_ops *with) {
+	int i;
+	for (i = 0; i < provider_count; i++)
+		if (providers[i] == was)
+			providers[i] = with;
+}
+
 const struct fm_provider_ops *fm_provider_for_path(const char *path) {
 	const struct fm_provider_ops *best = 0, *fallback = 0;
 	int best_score = 0, i;
@@ -30,6 +38,26 @@ const struct fm_provider_ops *fm_provider_for_path(const char *path) {
 		}
 	}
 	return best ? best : fallback;
+}
+
+// The seconds went into fm_entry's padding: no list or stack frame grew
+// (change keep-file-dates).
+_Static_assert(sizeof(void *) != 4 || sizeof(struct fm_entry) == 56,
+	       "fm_entry grew");
+
+int fm_date_usable(const struct fm_entry *e) {
+	return e->month >= 1 && e->month <= 12 && e->day >= 1 && e->day <= 31
+	       && e->hour < 24 && e->minute < 60 && e->second < 60;
+}
+
+ULONG fm_dos_stamp(const struct fm_entry *e) {
+	if (e->year < 1980)
+		return (1UL << 21) | (1UL << 16); // 1-Jan-1980 00:00:00
+	if (e->year > 2107)
+		return 0xFF9FBF7DUL; // 31-Dec-2107 23:59:58
+	return ((ULONG)(e->year - 1980) << 25) | ((ULONG)e->month << 21)
+	       | ((ULONG)e->day << 16) | ((ULONG)e->hour << 11)
+	       | ((ULONG)e->minute << 5) | (ULONG)(e->second >> 1);
 }
 
 int fm_provider_list(const struct fm_provider_ops **out, int max) {
