@@ -4,6 +4,7 @@
 #include "fm_str.h"
 #define text_at(x, y, s, c, f, b) fm_text(rp, x, y, s, c, f, b)
 #define name_cmp fm_name_cmp
+#include "fm_volume.h"
 #include "fm_pane.h"
 #include "fm_size.h"
 #include "fm_provider.h"
@@ -276,14 +277,13 @@ static void list_volumes(void) {
 	e.is_dir = 1;
 	e.type = FM_TYPE_DIR;
 	for (i = 0; i < n; i++) {
-		int l = 0;
+		int l;
 		const char *s;
-		while (r[i].name[l] && l < FM_MAX_NAME - 2) {
-			e.name[l] = (UBYTE)r[i].name[l];
-			l++;
-		}
-		e.name[l++] = ':';
-		if (r[i].state != FM_DISK_OK) {
+		if (r[i].state == FM_DISK_OK) // "Work:", or "DF1: (Twin)"
+			fm_volume_label(r[i].name, (char *)e.name, FM_MAX_NAME);
+		else {
+			l = fm_append((char *)e.name, 0, FM_MAX_NAME - 1, r[i].name);
+			e.name[l++] = ':';
 			s = fm_disk_state_text(r[i].state);
 			if (l < FM_MAX_NAME - 3) {
 				e.name[l++] = ' ';
@@ -292,8 +292,8 @@ static void list_volumes(void) {
 			while (*s && l < FM_MAX_NAME - 2)
 				e.name[l++] = (UBYTE)*s++;
 			e.name[l++] = ')';
+			e.name[l] = 0;
 		}
-		e.name[l] = 0;
 		store(count, &e);
 		if (count >= cache_base && count - cache_base < cap)
 			cache[count - cache_base].flags |= (UBYTE)(
@@ -1262,10 +1262,24 @@ int fm_pane_item_kind(ULONG index) {
 	return p->is_dir ? 1 : (p->flags & PF_ARCHIVE) ? 2 : 0;
 }
 
+void fm_pane_rebase(const char *p) {
+	if (strlen(p) < FM_MAX_PATH)
+		memcpy(path, p, strlen(p) + 1);
+}
+
 int fm_pane_item_path(ULONG index, char *out) {
 	const struct pentry *p = entry_at(index);
 	if (!p)
 		return FM_ERR_NOTFOUND;
+	if (!results_mode && !path[0] && !(p->flags & PF_NODISK)) {
+		int i = 0; // a volume: "DF1: (Twin)" is "DF1:"
+		while (p->name[i] && (i == 0 || p->name[i - 1] != ':')) {
+			out[i] = p->name[i];
+			i++;
+		}
+		out[i] = 0;
+		return 0;
+	}
 	if (!results_mode)
 		return fm_path_join(out, path, p->name);
 	if (fm_path_join(out, results_root, "") != 0)

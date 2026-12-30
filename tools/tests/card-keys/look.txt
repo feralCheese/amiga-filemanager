@@ -115,5 +115,5 @@ k A-s
 w 100
 s
 k esc
-w 10
+w 60
 k A-q

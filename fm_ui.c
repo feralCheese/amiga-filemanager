@@ -28,6 +28,7 @@
 #include "fm_dragimg.h"
 #include "fm_notify.h"
 #include "fm_hist.h"
+#include "fm_volume.h"
 #include "fm_icons.h"
 #include "fm_doslist.h"
 #include "fm_diskcopy.h"
@@ -787,7 +788,7 @@ static void draw_all(void) {
 static void remember_view(void) {
 	if (fm_pane_in_results())
 		return;
-	fm_prefs_folder_set(cur_path, (UBYTE)(state.view - FM_CMD_VIEW_ICONS),
+	fm_prefs_folder_set(fm_volume_pref_path(cur_path), (UBYTE)(state.view - FM_CMD_VIEW_ICONS),
 			    (UBYTE)(state.sort == FM_CMD_SORT_NONE ? 0
 				    : state.sort - FM_CMD_SORT_NAME + 1),
 			    state.sort_rev, state.dirs_first);
@@ -795,7 +796,7 @@ static void remember_view(void) {
 
 static void recall_view(void) {
 	UBYTE v = 0, so = 0, r = 0, d = 1;
-	if (!fm_prefs_folder_get(cur_path, &v, &so, &r, &d))
+	if (!fm_prefs_folder_get(fm_volume_pref_path(cur_path), &v, &so, &r, &d))
 		v = (UBYTE)fm_prefs_default_view(); // Options: Default view
 	if (v > 3 || (v == 3 && !fm_sys_info()->enhanced))
 		v = 0; // Large Icons only where offered: Icons elsewhere
@@ -859,7 +860,7 @@ static void navigate(void) {
 		state.has_dir = 0; // nothing to paste into, nothing to create
 	state.selected = 0; // a new directory starts with nothing selected
 	if (!nav_from_hist) // Back/Forward move in the history instead
-		fm_hist_push(cur_path);
+		fm_hist_push(cur_path, fm_tree_path_id(cur_path));
 	recall_view();      // its own view and sort, if it has one
 	sync_menus();
 	p = cur_path[0] && !cur_disk ? fm_provider_for_path(cur_path) : 0;
@@ -914,7 +915,9 @@ static void drain_main_input(void) {
 // and re-list the current directory. (No full repaint first: the window
 // is SMART_REFRESH, so what a dialog covered comes back by itself, and an
 // extra repaint made the pane flash once more.)
+static int merge_volumes(char *added, char *removed);
 static void after_op(void) {
+	merge_volumes(0, 0); // (a disk may now be reached another way)
 	if (fm_tree_refresh()) // current directory vanished: tree moved up
 		fm_tree_selected_path(cur_path);
 	cur_disk = fm_tree_selected_disk();
@@ -1124,6 +1127,50 @@ static void src_dir(char *out) {
 		parent_of(tsrc, out);
 	else
 		memcpy(out, cur_path, FM_MAX_PATH);
+}
+
+// ---- the disk a command was meant for (change same-name-disks) ----
+// Disks can come and go while a dialog is open or a batch is running, and a
+// path can then lead to another disk of the same name. Commands note their
+// disk when they start and look again before each change.
+static int volume_check(void);
+static ULONG cmd_disk;             // of the entries the command acts on
+static char cmd_dir[FM_MAX_PATH];
+
+static void cmd_begin(const char *dir) {
+	memcpy(cmd_dir, dir, FM_MAX_PATH);
+	cmd_disk = fm_tree_path_id(cmd_dir);
+}
+
+// dir still leads to the disk id. A disk that is out is all right: AmigaDOS
+// asks for it.
+static int disk_same(ULONG id, const char *dir) {
+	static char now[FM_MAX_PATH];
+	int r;
+	if (!id)
+		return 1;
+	r = fm_volume_find(id, dir, now);
+	return r == FM_VOL_AWAY || (r == FM_VOL_OK && fm_path_same(now, dir));
+}
+
+// After a dialog: follow disks that came or went meanwhile, so the command
+// goes on with its own disk. 0: that disk is gone, there is nothing to do.
+static int cmd_resync(void) {
+	ULONG id = cmd_disk;
+	int gone = (volume_check() & 2) != 0;
+	if (id && fm_volume_find(id, cmd_dir, cmd_dir) == FM_VOL_OTHER)
+		gone = 1;
+	if (id && tdir[0] && fm_volume_find(id, tdir, tdir) == FM_VOL_OTHER)
+		gone = 1;
+	if (id && tsrc[0] && fm_volume_find(id, tsrc, tsrc) == FM_VOL_OTHER)
+		gone = 1;
+	if (gone)
+		draw_status();
+	return !gone;
+}
+
+static int cmd_disk_same(void) {
+	return disk_same(cmd_disk, cmd_dir);
 }
 
 // Drops to Workbench: Workbench hears about the change (notify_wb: 1 = the
@@ -1384,6 +1431,7 @@ static void run_batch(int move, const char *dest_dir, const char *title,
 	ULONG total = src_count(), items, bytes;
 	ULONG skipped = 0, paired = 0;
 	int err = 0, ferr, r, skip_err = 0;
+	ULONG to_disk = fm_tree_path_id(dest_dir);
 
 	busy(1);
 	fm_progress_begin(&pr, win, title, 0, 0);
@@ -1406,6 +1454,10 @@ static void run_batch(int move, const char *dest_dir, const char *title,
 			paired++;          // one item with it, not one of its own
 			snap(&pr, fk);
 			continue;
+		}
+		if (!cmd_disk_same() || !disk_same(to_disk, dest_dir)) {
+			err = FM_ERR_DISK;
+			break;
 		}
 		err = move ? fm_op_move(src, dst, &pr) : fm_op_copy(src, dst, &pr);
 		if (err == FM_ERR_EXISTS) { // onto itself: nothing to do
@@ -1489,7 +1541,7 @@ static void run_delete(void) {
 		n = fm_bs(" items?");
 	}
 	if (!fm_confirm(win, line, "Drawers are deleted with their contents.",
-			"Delete", "Cancel"))
+			"Delete", "Cancel") || !cmd_resync())
 		return;
 	busy(1);
 	fm_progress_begin(&pr, win, "Deleting", 0, 0);
@@ -1503,8 +1555,8 @@ static void run_delete(void) {
 	while (!err && (r = src_next(&idx, &e, path, 1)) != 0) {
 		ULONG fk = tsrc[0] || slist ? k : total - 1 - k;
 		k++;
-		if (r < 0) {
-			err = FM_ERR_NOMEM;
+		if (r < 0 || !cmd_disk_same()) {
+			err = r < 0 ? FM_ERR_NOMEM : FM_ERR_DISK;
 			break;
 		}
 		if (icon_of_source(path)) { // one item with its object:
@@ -1591,7 +1643,10 @@ static void cmd_rename(void) {
 	for (i = 0; i < FM_MAX_NAME - 1 && e.name[i]; i++)
 		name[i] = (char)e.name[i];
 	name[i] = 0;
-	if (!fm_ask_string(win, "Rename", "New name:", name, FM_MAX_NAME))
+	if (!fm_ask_string(win, "Rename", "New name:", name, FM_MAX_NAME)
+	    || !cmd_resync())
+		return;
+	if (cmd_disk && fm_volume_find(cmd_disk, from, from) == FM_VOL_OTHER)
 		return;
 	// Same directory as the item: everything up to its last '/' or ':'.
 	for (cut = (int)strlen(from); cut > 0; cut--)
@@ -1601,7 +1656,7 @@ static void cmd_rename(void) {
 	to[cut] = 0;
 	if (fm_path_join(to, to, name))
 		return;
-	err = fm_op_rename(from, to);
+	err = cmd_disk_same() ? fm_op_rename(from, to) : FM_ERR_DISK;
 	if (!err && (err = icon_rename(from, to)) != 0)
 		// the icon could not follow (e.g. one of the new name is there):
 		// the object goes back, so the pair stays together (icon-pairs)
@@ -1616,11 +1671,11 @@ static void cmd_newdir(void) {
 
 	memcpy(name, "Unnamed", 8);
 	if (!fm_ask_string(win, "New Drawer", "Name of the new drawer:", name,
-			   FM_MAX_NAME))
+			   FM_MAX_NAME) || !cmd_resync())
 		return;
 	if (fm_path_join(path, dest_dir(), name))
 		return;
-	err = fm_op_mkdir(path);
+	err = cmd_disk_same() ? fm_op_mkdir(path) : FM_ERR_DISK;
 	report("Created", err ? 0 : 1, 1, err, 0);
 	after_op();
 }
@@ -1649,7 +1704,8 @@ static void cmd_attrs(void) {
 		n = fm_bs(" items (shown: first)");
 	}
 	before = after = e.prot;
-	if (!fm_edit_prot(win, "Attributes", what, p->prot_bits, &after))
+	if (!fm_edit_prot(win, "Attributes", what, p->prot_bits, &after)
+	    || !cmd_resync())
 		return;
 	changed = (before ^ after) & p->prot_bits;
 	if (!changed) {
@@ -1665,7 +1721,8 @@ static void cmd_attrs(void) {
 			err = FM_ERR_NOMEM;
 			break;
 		}
-		r = p->set_prot(path, changed, after, ~after);
+		r = cmd_disk_same() ? p->set_prot(path, changed, after, ~after)
+				    : FM_ERR_DISK;
 		if (r) {
 			failed++;
 			fail_err = r;
@@ -1704,6 +1761,7 @@ static void cmd_clip_put(int op) {
 		h.provider[i] = p->name[i];
 	for (i = 0; dir[i] && i < FM_MAX_PATH - 1; i++)
 		h.dir[i] = dir[i];
+	h.disk = fm_tree_path_id(dir);
 	while (src_next(&idx, &e, ipath, 0) > 0) { // sizes first: IFF lengths
 		h.count++;
 		h.bytes += e.size;
@@ -1759,8 +1817,9 @@ static int clip_icon_of_entry(const char *name) {
 
 static void cmd_paste(void) {
 	static char src[FM_MAX_PATH], dst[FM_MAX_PATH];
-	const char *to = dest_dir();
-	const struct fm_provider_ops *pd = fm_provider_for_path(to);
+	static char from[FM_MAX_PATH], to[FM_MAX_PATH];
+	const struct fm_provider_ops *pd = fm_provider_for_path(dest_dir());
+	ULONG to_disk = fm_tree_path_id(dest_dir());
 	struct fm_clip_head h;
 	struct fm_clip_entry ce;
 	struct fm_progress pr;
@@ -1773,7 +1832,14 @@ static void cmd_paste(void) {
 					      : "Clipboard cannot be read"));
 		return;
 	}
-	if (fm_path_same(h.dir, to)) {
+	memcpy(to, dest_dir(), FM_MAX_PATH);
+	// Where the clip's disk is now. One that is out: AmigaDOS asks for it.
+	if (fm_volume_find(h.disk, h.dir, from) == FM_VOL_OTHER) {
+		fm_clip_read_end();
+		(fm_bat(op_msg, sizeof(op_msg)), fm_bs("Paste: another disk is in place of the source"));
+		return;
+	}
+	if (fm_path_same(from, to)) {
 		fm_clip_read_end();
 		(fm_bat(op_msg, sizeof(op_msg)), fm_bs("Paste: this is the drawer they came from"));
 		return;
@@ -1802,7 +1868,7 @@ static void cmd_paste(void) {
 					clip_names_len += l;
 				}
 			}
-			if (fm_path_join(src, h.dir, ce.name) || !entry_of(src, &e)) {
+			if (fm_path_join(src, from, ce.name) || !entry_of(src, &e)) {
 				memset(&e, 0, sizeof(e)); // gone: skipped later
 			}
 			if (count_entry(&pr, src, &e, &items, &bytes))
@@ -1820,7 +1886,12 @@ static void cmd_paste(void) {
 			err = FM_ERR_IO;
 			break;
 		}
-		if (fm_path_join(src, h.dir, ce.name)
+		// (The disk put in for AmigaDOS may be another one of that name.)
+		if (!disk_same(h.disk, from) || !disk_same(to_disk, to)) {
+			err = FM_ERR_DISK;
+			break;
+		}
+		if (fm_path_join(src, from, ce.name)
 			|| fm_path_join(dst, to, ce.name)) {
 			err = FM_ERR_NOMEM;
 			break;
@@ -2137,8 +2208,10 @@ static void go_history(int dir) {
 	const char *p;
 	op_msg[0] = 0; // an old message would hide where we are now
 	while ((p = fm_hist_peek(dir)) != 0) {
-		memcpy(where, p, strlen(p) + 1);
-		if (show_location(where)) {
+		// Where that disk is now; another disk is never shown for it.
+		where[0] = 0;
+		if ((!p[0] || fm_volume_find(fm_hist_id(dir), p, where) == FM_VOL_OK)
+		    && show_location(where)) {
 			fm_hist_move(dir);
 			nav_from_hist = 1;
 			fm_tree_draw();
@@ -2146,9 +2219,9 @@ static void go_history(int dir) {
 			nav_from_hist = 0;
 			return;
 		}
-		fm_hist_drop(dir); // gone: skip it
-		(fm_bat(op_msg, sizeof(op_msg)), fm_bs(where[0] ? where : "?"),
+		(fm_bat(op_msg, sizeof(op_msg)), fm_bs(p),
 		 fm_bs(" is no longer available"));
+		fm_hist_drop(dir); // gone: skip it
 	}
 	sync_menus();
 	tb_update();
@@ -2160,6 +2233,20 @@ static void go_history(int dir) {
 // state in step. When the selection moved (2) the caller navigates.
 static int merge_volumes(char *added, char *removed) {
 	int r = fm_tree_refresh_volumes(added, removed);
+	if ((r & 4) && !(r & 2)) { // the disk shown may be reached another way
+		static char now[FM_MAX_PATH];
+		fm_tree_selected_path(now);
+		if (!fm_path_same(now, cur_path)) {
+			memcpy(cur_path, now, FM_MAX_PATH);
+			if (fm_pane_in_results() || fm_find_active()) {
+				navigate(); // the results' paths are the old ones
+			} else {
+				fm_pane_rebase(cur_path);
+				fm_notify_watch(cur_disk ? "" : cur_path);
+				tb_update();
+			}
+		}
+	}
 	if (r && !(r & 2)) {
 		if (cur_disk) // "No disk" -> "Not a DOS disk"
 			cur_disk = fm_tree_selected_disk();
@@ -2309,26 +2396,28 @@ static int banding;    // a rubber-band selection is in progress
 // the missing disk ("Please insert volume ..."). Not during a drag, band
 // or divider move: the check waits until it ends.
 static int vol_pending;
-static char fmt_select[FM_MAX_NAME + 2]; // a formatted volume to show (Format)
+static char fmt_select[FM_MAX_NAME]; // a formatted volume to show (Format)
+static char fmt_drive[FM_MAX_DEV];   // ... and its drive
 
-static void volume_check(void) {
+// Returns what merge_volumes says (0 = nothing changed).
+static int volume_check(void) {
 	static char added[FM_MAX_NAME], removed[FM_MAX_NAME];
 	int r;
 
 	if (dragging || banding || splitting) {
 		vol_pending = 1;
-		return;
+		return 0;
 	}
 	vol_pending = 0;
 	r = merge_volumes(added, removed);
-	if (fmt_select[0] && fm_tree_select_path(fmt_select)) {
+	if (fmt_select[0] && fm_tree_select_drive(fmt_drive, fmt_select)) {
 		fmt_select[0] = 0; // a disk just formatted: show it
 		fm_tree_draw();
 		navigate();
-		return;
+		return r;
 	}
 	if (!r)
-		return;
+		return 0;
 	if (keep_op_msg)
 		; // Disk Copy's result stays, or a comment not saved
 	else if (removed[0])
@@ -2342,6 +2431,7 @@ static void volume_check(void) {
 	else
 		draw_status();
 	fm_tree_draw();
+	return r;
 }
 static int drag_moved; // the pointer left the origin item
 
@@ -2647,6 +2737,7 @@ static void receive_drop(WORD x, WORD y, UWORD count, const char *paths,
 
 	if (!count)
 		return;
+	volume_check(); // the paths are of this moment: so must the tree be
 	memcpy(dest, cur_path, FM_MAX_PATH);
 	if ((node = fm_tree_hit(x, y)) != FM_TREE_NO_NODE) {
 		fm_tree_node_path(node, dest);
@@ -2672,6 +2763,7 @@ static void receive_drop(WORD x, WORD y, UWORD count, const char *paths,
 	{ // dropped where they already are: nothing to do
 		static char from_dir[FM_MAX_PATH];
 		parent_of(paths, from_dir);
+		cmd_begin(from_dir);
 		if (fm_path_same(from_dir, dest)) {
 			(fm_bat(op_msg, sizeof(op_msg)), fm_bs("Source and destination are the same"));
 			draw_status();
@@ -2706,6 +2798,7 @@ static void drag_drop(WORD mx, WORD my, UWORD qual) {
 	drag_key_at(mx, my, &k);
 	kind = drag_resolve(&k, mx, my, dest, &why);
 	drag_end_visual();
+	cmd_begin(cur_path);
 	switch (kind) {
 	case DT_OTHER: // released over another File Manager window
 		send_selection((int)k.id, (WORD)(win->LeftEdge + mx),
@@ -2744,6 +2837,7 @@ static void drag_drop(WORD mx, WORD my, UWORD qual) {
 // session, else at the current drawer.
 
 static char last_dest[FM_MAX_PATH];
+static ULONG last_dest_disk;
 
 static void cmd_copy_to(int move) {
 	static char what[64], dest[FM_MAX_PATH];
@@ -2759,7 +2853,9 @@ static void cmd_copy_to(int move) {
 		n = fm_bs(" items");
 	}
 	fm_bs(" to:");
-	memcpy(dest, last_dest[0] ? last_dest : cur_path, FM_MAX_PATH);
+	if (!last_dest[0]
+	    || fm_volume_find(last_dest_disk, last_dest, dest) != FM_VOL_OK)
+		memcpy(dest, cur_path, FM_MAX_PATH);
 	r = fm_pick_drawer(win, move ? "Move To" : "Copy To", what,
 			   move ? "Move" : "Copy", dest);
 	op_msg[0] = 0;
@@ -2767,6 +2863,11 @@ static void cmd_copy_to(int move) {
 		(fm_bat(op_msg, sizeof(op_msg)), fm_bs("Not enough memory for the list"));
 	} else if (r > 0) {
 		memcpy(last_dest, dest, FM_MAX_PATH);
+		last_dest_disk = fm_volume_id(dest);
+		if (!cmd_resync()
+		    || (last_dest_disk
+			&& fm_volume_find(last_dest_disk, dest, dest) != FM_VOL_OK))
+			return;
 		src_dir(from);
 		if (fm_path_same(dest, from))
 			(fm_bat(op_msg, sizeof(op_msg)), fm_bs("Source and destination are the same"));
@@ -3291,20 +3392,21 @@ static void props_volume(const char *path) {
 	static char name[FM_MAX_NAME], vname[12][FM_MAX_NAME], line[48];
 	static char vdev[12][FM_MAX_DEV];
 	const struct fm_provider_ops *p = fm_provider_for_path(path);
-	ULONG free_kb = 0, total_kb = 0, used;
+	ULONG free_kb = 0, total_kb = 0, used, vid[12];
 	int n = (int)strlen(path) - 1, i, nv, have;
 	const char *dev = "";
 
 	memcpy(name, path, (unsigned long)n); // "Work:" -> "Work"
 	name[n] = 0;
-	nv = fm_provider_roots(vname, vdev, 12);
+	nv = fm_provider_roots(vname, vdev, vid, 12);
 	for (i = 0; i < nv; i++)
 		if (fm_path_same(vname[i], name))
 			dev = vdev[i];
 	have = p && p->volinfo && p->volinfo(path, &free_kb, &total_kb) == 0;
 	if (!fm_card_open(win, "Properties", 8))
 		return;
-	fm_card_line(0, "Name:", path);
+	fm_volume_label(name, line, sizeof(line));
+	fm_card_line(0, "Name:", line);
 	fm_card_line(1, "Type:", (dev[0] == 'D' && dev[1] == 'F') ? "Floppy disk"
 			 : (fm_path_same(dev, "RAM") || fm_path_same(name, "RAM Disk"))
 				? "RAM disk" : dev[0] ? "Hard disk" : "Volume");
@@ -3387,7 +3489,12 @@ static void note_end(const char *path) {
 		i++;
 	if (note[i] == note_was[i])
 		return; // as it was: nothing is written
-	err = p->set_comment(path, note);
+	{ // the disk may have got a twin while the card was open
+		static char now[FM_MAX_PATH];
+		int at = cmd_disk ? fm_volume_find(cmd_disk, path, now) : FM_VOL_OK;
+		err = at == FM_VOL_OTHER ? FM_ERR_DISK
+					 : p->set_comment(cmd_disk ? now : path, note);
+	}
 	fm_bat(op_msg, sizeof(op_msg));
 	fm_bs(err ? "Comment not saved - " : note[0] ? "Comment saved"
 						     : "Comment removed");
@@ -3872,8 +3979,10 @@ static void cmd_diskcopy(UWORD node) {
 					fm_bs("(");
 					fm_bs(fm_disk_state_text(r[j].state));
 					fm_bs(")");
-				} else
-					fm_bs(r[j].name);
+				} else {
+					static char vn[FM_MAX_NAME];
+					fm_bs(fm_volume_name(names[i], vn) ? vn : r[j].name);
+				}
 				break;
 			}
 		lp[i] = label[i];
@@ -3992,6 +4101,7 @@ static void cmd_format(UWORD node) {
 	static struct fm_drive_dev fd;
 	char dev[FM_MAX_DEV];
 	struct fm_fmt_ui u;
+	static char vol_loc[FM_MAX_NAME]; // what paths on it start with
 	int dosv = DOSBase->dl_lib.lib_Version, n = 0, i, t = 0, quick,
 	    verify = 1, boot = 0, err, nr, has_vol = 0, state = FM_DISK_NONE;
 
@@ -4031,7 +4141,9 @@ static void cmd_format(UWORD node) {
 		if (fm_name_cmp(r[i].dev, dev) == 0) {
 			state = r[i].state;
 			if (state == FM_DISK_OK) {
-				memcpy(vol, r[i].name, FM_MAX_NAME);
+				memcpy(vol_loc, r[i].name, FM_MAX_NAME);
+				if (!fm_volume_name(dev, vol))
+					memcpy(vol, r[i].name, FM_MAX_NAME);
 				has_vol = 1;
 			}
 			break;
@@ -4066,9 +4178,9 @@ static void cmd_format(UWORD node) {
 		return;
 	fm_find_stop();
 	if (has_vol && cur_path[0]) { // the pane must not be on that disk
-		int l = (int)strlen(vol), k;
+		int l = (int)strlen(vol_loc), k;
 		for (k = 0; k < l && fm_lower((UBYTE)cur_path[k])
-					     == fm_lower((UBYTE)vol[k]); k++)
+					     == fm_lower((UBYTE)vol_loc[k]); k++)
 			;
 		if (k == l && cur_path[l] == ':') {
 			fm_tree_select_path("");
@@ -4099,7 +4211,8 @@ static void cmd_format(UWORD node) {
 		fm_bs(name);
 		if (fm_diskcopy_left_alone())
 			fm_bs(" - reinsert it to use it");
-		(fm_bat(fmt_select, sizeof(fmt_select)), fm_bs(name), fm_bs(":"));
+		(fm_bat(fmt_select, sizeof(fmt_select)), fm_bs(name));
+		memcpy(fmt_drive, dev, FM_MAX_DEV);
 	} else {
 		fm_bs("Format: ");
 		fm_bs(dev);
@@ -4124,7 +4237,7 @@ static void cmd_format(UWORD node) {
 	fm_volwatch_event(); // the drive is back with DOS: follow it
 	keep_op_msg = 1;
 	after_op();
-	if (fmt_select[0] && fm_tree_select_path(fmt_select)) {
+	if (fmt_select[0] && fm_tree_select_drive(fmt_drive, fmt_select)) {
 		fmt_select[0] = 0;
 		fm_tree_draw();
 		navigate();
@@ -4278,6 +4391,7 @@ static int tree_menu_on(UWORD node, WORD mx, WORD my) {
 	case FM_CMD_PROPS:
 		fm_find_stop(); // the count needs directory handles
 		memset(&e, 0, sizeof(e));
+		cmd_begin(path);
 		if (!l) {
 			props_computer();
 		} else if (nodisk) {
@@ -4298,6 +4412,16 @@ static int tree_menu_on(UWORD node, WORD mx, WORD my) {
 		return 0;
 	}
 	// Everything else runs the ordinary command on this node.
+	{ // (the menu may have been open while a disk came or went)
+		ULONG id = fm_tree_path_id(path);
+		volume_check();
+		if (id && fm_volume_find(id, path, path) != FM_VOL_OK) {
+			draw_status();
+			return 0;
+		}
+		l = (int)strlen(path);
+	}
+	cmd_begin(path);
 	memcpy(tdir, path, FM_MAX_PATH);
 	tsrc[0] = 0;
 	if (kind >= 2) {
@@ -4447,12 +4571,25 @@ static void cmd_options(void) {
 		(fm_bat(op_msg, sizeof(op_msg)), fm_bs("Options saved"));
 	// The shown folder follows a new default if it has no view of its own.
 	if (v != old_v && !fm_pane_in_results()
-	    && !fm_prefs_folder_get(cur_path, &a, &b, &c, &d)) {
+	    && !fm_prefs_folder_get(fm_volume_pref_path(cur_path), &a, &b, &c, &d)) {
 		recall_view();
 		after_op();
 		return;
 	}
 	draw_status();
+}
+
+static int cmd_acts(int cmd) {
+	switch (cmd) {
+	case FM_CMD_OPEN: case FM_CMD_NEWDIR: case FM_CMD_RENAME:
+	case FM_CMD_DELETE: case FM_CMD_PACK: case FM_CMD_PACK2:
+	case FM_CMD_PACK3: case FM_CMD_TEST: case FM_CMD_CLI_HERE:
+	case FM_CMD_ATTRS: case FM_CMD_PROPS: case FM_CMD_CUT:
+	case FM_CMD_CLIPCOPY: case FM_CMD_PASTE: case FM_CMD_COPY:
+	case FM_CMD_MOVE: case FM_CMD_FIND:
+		return 1;
+	}
+	return 0;
 }
 
 static int dispatch_cmd(int cmd) {
@@ -4462,6 +4599,13 @@ static int dispatch_cmd(int cmd) {
 		return 0;
 	last_cmd = cmd_label(cmd);
 	keep_op_msg = 0;
+	// What acts on files first follows disks that have just come or gone.
+	if (!tree_cmd && cmd_acts(cmd)) {
+		int r = volume_check();
+		if ((r & 2) || (r && !cur_path[0]))
+			return 0; // the entries it was meant for are gone
+		cmd_begin(cur_path);
+	}
 	// A running search holds directory handles: file operations stop it
 	// (view, sort and selection changes may run alongside).
 	if (fm_find_active() && cmd != FM_CMD_SELALL && cmd != FM_CMD_SELNONE

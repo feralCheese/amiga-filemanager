@@ -23,6 +23,7 @@ $machines = [ordered]@{ # config, the disk offered for it
 	k32   = 'FM-A500-K32-030HD.uae', 'filemanager-uat-030.adf' # KS3.2, no HDF
 	a4000 = 'FM-A4000-060.uae', 'filemanager-uat-060.adf'   # KS3.2
 }
+. "$PSScriptRoot\quiet.ps1"
 $foreign = Get-Process winuae64 -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowTitle -notmatch '\[fm-(boot|card|dates)-' }
 if ($foreign) { throw 'WinUAE is running: close it first.' }
 Add-Type -AssemblyName System.Drawing
@@ -85,12 +86,13 @@ try {
 			Set-ItemProperty "$($j.b).adf" IsReadOnly $false
 			$c = @((Get-Content "$uae\$base") | Where-Object { $_ -notmatch '^(floppy1|hardfile2|uaehf0|filesystem2|uaehf1|ntsc)=' } |
 				ForEach-Object { $_ -replace '^floppy0=.*', "floppy0=$($j.b).adf" })
+			$c = @($c | Where-Object { $_ -notmatch $quietDrop }) + $quietCfg
 			if ($j.v -eq 'NTSC') { $c += 'ntsc=true' }
 			$c | Set-Content -Encoding ascii "$($j.b).uae"
 			$j.p = Start-Process 'C:\Program Files\WinUAE\winuae64.exe' -PassThru -ArgumentList "$($j.b).uae"
 			$j.t = Get-Date; $j.seen = 0; $run += $j
 		}
-		Start-Sleep -Milliseconds 1500
+		foreach ($z in 1..10) { Start-Sleep -Milliseconds 150; Restore-Focus @($run | ForEach-Object { $_.p.Id }) }
 		$left = @()
 		foreach ($j in $run) {
 			$j.p.Refresh(); $age = ((Get-Date) - $j.t).TotalSeconds; $end = $false

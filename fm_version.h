@@ -1,10 +1,11 @@
 // fm_version - the program's name and version, shown by Help > About and
 // by the AmigaDOS Version command (the $VER string in main.c).
+// major.minor.build: a release that only fixes things raises the build.
 // Bump FM_VERSION and FM_DATE (dd.mm.yyyy) for each release.
 #pragma once
 
 #define FM_NAME    "File Manager"
-#define FM_VERSION "1.3"
+#define FM_VERSION "1.3.1"
 #define FM_DATE    "30.12.2026"
 
 // The CPU this build is compiled for (task 7.2: three builds), and what it

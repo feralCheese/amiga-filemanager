@@ -148,6 +148,8 @@ void fm_pane_results_begin(const char *root);
 int fm_pane_results_add(const char *reldir, const struct fm_entry *e);
 int fm_pane_in_results(void);
 // Full path of the item at index (search results included).
+// The listed drawer is now reached by path p (its disk is the same one).
+void fm_pane_rebase(const char *p);
 int fm_pane_item_path(ULONG index, char *out);
 
 // Listing state for the status line.

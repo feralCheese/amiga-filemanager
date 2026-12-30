@@ -138,6 +138,23 @@ static int put_string_chunk(ULONG id, const char *s) {
 	return r ? FM_ERR_IO : 0;
 }
 
+// SDIR: the drawer and, behind its NUL, the disk's id. A File Manager before
+// 1.3.1 stops at the NUL (change same-name-disks).
+static ULONG dir_chunk_size(const struct fm_clip_head *h) {
+	ULONG len = strlen(h->dir) + 1 + 4;
+	return 8 + len + (len & 1);
+}
+
+static int put_dir_chunk(const struct fm_clip_head *h) {
+	ULONG len = strlen(h->dir) + 1;
+	static const UBYTE zero = 0;
+	int r = put_long(ID_SDIR) || put_long(len + 4) || put(h->dir, len)
+		|| put_long(h->disk);
+	if (!r && (len & 1))
+		r = put(&zero, 1);
+	return r ? FM_ERR_IO : 0;
+}
+
 static ULONG string_chunk_size(const char *s) {
 	ULONG len = strlen(s) + 1;
 	return 8 + len + (len & 1);
@@ -156,7 +173,7 @@ static ULONG ents_size; // bytes of ENTS records still expected
 // size of the ENTS records (sum of record_size over the names).
 int fm_clip_write_begin(const struct fm_clip_head *h, ULONG records) {
 	ULONG form = 4 + (8 + 12) + string_chunk_size(h->provider)
-		     + string_chunk_size(h->dir) + 8 + records;
+		     + dir_chunk_size(h) + 8 + records;
 
 	use_internal = !open_device();
 	if (!use_internal) {
@@ -173,7 +190,7 @@ int fm_clip_write_begin(const struct fm_clip_head *h, ULONG records) {
 		|| put_long(ID_HEAD) || put_long(12) || put_word(1)
 		|| put_word(h->op) || put_long(h->count) || put_long(h->bytes)
 		|| put_string_chunk(ID_PROV, h->provider)
-		|| put_string_chunk(ID_SDIR, h->dir)
+		|| put_dir_chunk(h)
 		|| put_long(ID_ENTS) || put_long(records)) {
 		if (!use_internal) { // device refused (e.g. no CLIPS:): fall back
 			use_internal = 1;
@@ -264,8 +281,17 @@ int fm_clip_read_begin(struct fm_clip_head *h) {
 			if (get_string(h->provider, len, sizeof(h->provider)))
 				return FM_ERR_IO;
 		} else if (id == ID_SDIR) {
-			if (get_string(h->dir, len, sizeof(h->dir)))
+			char d[FM_MAX_PATH + 8];
+			ULONG n;
+			memset(d, 0, sizeof(d));
+			if (get_string(d, len, sizeof(d)))
 				return FM_ERR_IO;
+			n = strlen(d) + 1;
+			if (n > sizeof(h->dir))
+				return FM_ERR_IO;
+			memcpy(h->dir, d, n);
+			if (len == n + 4)
+				memcpy(&h->disk, d + n, 4);
 		} else if (id == ID_ENTS) {
 			left_in_ents = len;
 			return h->count ? 0 : FM_ERR_NOTFOUND;

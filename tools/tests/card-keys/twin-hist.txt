@@ -1,0 +1,28 @@
+w 60
+k A-l
+n 40 bs
+t DF1:d
+k ret
+w 70
+k A-l
+n 40 bs
+t DF3:
+k ret
+w 70
+x 1 -
+w 60
+x 1 B
+w 120
+s
+k A-b
+w 60
+s
+k A-l
+n 40 bs
+t DF3:d
+k ret
+w 70
+k A-b
+w 60
+s
+k A-q

@@ -8,6 +8,7 @@
 #include "fm_dialog.h"
 #include "fm_provider.h"
 #include "fm_ops.h"
+#include "fm_volume.h"
 
 #include <intuition/intuition.h>
 #include <intuition/intuitionbase.h>
@@ -1265,9 +1266,9 @@ static void pick_draw_volumes(void) {
 	for (r = 0; r < pick_rows; r++) {
 		if (r < nvol) {
 			with_colon(vn, pl->vol[r]);
-			cl = (int)strlen(vn);
-			pick_text(vx, (WORD)(ly + r * rh), vn, VOL_COLS - 1,
-				  pick_cur[0] && prefix_ci(pick_cur, vn, cl));
+			cl = pick_cur[0] && prefix_ci(pick_cur, vn, (int)strlen(vn));
+			fm_volume_label(pl->vol[r], vn, sizeof(vn)); // "DF1: (Twin)"
+			pick_text(vx, (WORD)(ly + r * rh), vn, VOL_COLS - 1, cl);
 		} else {
 			pick_text(vx, (WORD)(ly + r * rh), "", VOL_COLS - 1, 0);
 		}
@@ -1282,7 +1283,7 @@ static void pick_draw_list(void) {
 			static char vn[FM_MAX_NAME + 2];
 			const char *nm = pl->name[pl->order[i]];
 			if (pl->kind[pl->order[i]] == PK_VOLUME) { // "Work:"
-				with_colon(vn, nm);
+				fm_volume_label(nm, vn, sizeof(vn));
 				nm = vn;
 			}
 			pick_text(lx, (WORD)(ly + r * rh), nm, PICK_COLS - 2,
@@ -2111,7 +2112,10 @@ int fm_pick_drawer(struct Window *parent, const char *title, const char *what,
 	DrawBorder(pick_w->RPort, &frame, 0, 0);
 	pick_text(vx, 14, what, VOL_COLS + PICK_COLS, 0);
 	pick_text(vx, path_y, "Drawer:", PATH_LABEL - 1, 0);
-	nvol = (UWORD)fm_provider_roots(pl->vol, pl->vdev, PICK_ROOTS);
+	{
+		ULONG id[PICK_ROOTS];
+		nvol = (UWORD)fm_provider_roots(pl->vol, pl->vdev, id, PICK_ROOTS);
+	}
 	if ((WORD)nvol < 0)
 		nvol = 0;
 	for (i = 1; i < nvol; i++) { // by name, as the tree shows them

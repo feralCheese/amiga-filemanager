@@ -1,6 +1,7 @@
 // fm_wb - drag and drop with Workbench. See fm_wb.h.
 #include "support/gcc8_c_support.h"
 #include "fm_str.h"
+#include "fm_volume.h"
 #include "fm_wb.h"
 #include "fm_provider.h"
 #include "fm_sys.h"
@@ -35,6 +36,40 @@ static struct Window *mywin;
 static char *got;       // the last drop's paths
 static ULONG got_size;
 
+#if FM_SELFTEST == 4
+// A drop for the key script ("o" in fm_selftest.c): its test disks have no
+// Workbench. "x y dir|name" becomes the message Workbench would send.
+const char *volatile fm_wb_test_drop;
+static void test_drop(void) {
+	static struct AppMessage am;
+	static struct WBArg arg;
+	static char dir[FM_MAX_PATH], name[FM_MAX_NAME];
+	const char *p = fm_wb_test_drop;
+	WORD v[2] = { 0, 0 };
+	int i;
+	if (!p || !port)
+		return;
+	fm_wb_test_drop = 0;
+	for (i = 0; i < 2; i++, p++)
+		while (*p >= '0' && *p <= '9')
+			v[i] = (WORD)(v[i] * 10 + *p++ - '0');
+	for (i = 0; *p >= ' ' && *p != '|'; i++)
+		dir[i] = *p++;
+	dir[i] = 0;
+	for (i = 0, p++; *p >= ' '; i++)
+		name[i] = *p++;
+	name[i] = 0;
+	arg.wa_Lock = Lock((CONST_STRPTR)dir, ACCESS_READ); // (never unlocked)
+	arg.wa_Name = (BYTE *)name;
+	am.am_Type = AMTYPE_APPWINDOW;
+	am.am_NumArgs = 1;
+	am.am_ArgList = &arg;
+	am.am_MouseX = v[0];
+	am.am_MouseY = v[1];
+	PutMsg(port, &am.am_Message);
+}
+#endif
+
 static int dos36(void) { return DOSBase->dl_lib.lib_Version >= 36; }
 
 int fm_wb_open(struct Window *win) {
@@ -47,6 +82,10 @@ int fm_wb_open(struct Window *win) {
 		WorkbenchBase = OpenLibrary((CONST_STRPTR)"workbench.library", 36);
 		fm_sys_loud(old);
 	}
+#if FM_SELFTEST == 4
+	if (!WorkbenchBase)
+		port = CreateMsgPort();
+#endif
 	if (!WorkbenchBase)
 		return 0;
 	if (!OpenDevice((CONST_STRPTR)"input.device", 0,
@@ -89,6 +128,7 @@ ULONG fm_wb_sigmask(void) {
 static int arg_path(const struct WBArg *a, char *out, LONG max) {
 	if (!a->wa_Lock || !NameFromLock(a->wa_Lock, (STRPTR)out, max))
 		return 0;
+	fm_volume_fix((LONG)a->wa_Lock, out);
 	if (a->wa_Name && a->wa_Name[0])
 		return AddPart((STRPTR)out, (CONST_STRPTR)a->wa_Name, max) != 0;
 	return 1;
@@ -103,6 +143,9 @@ int fm_wb_next_drop(WORD *x, WORD *y, UWORD *count, const char **paths,
 
 	if (!port)
 		return 0;
+#if FM_SELFTEST == 4
+	test_drop();
+#endif
 	while ((am = (struct AppMessage *)GetMsg(port))) {
 		if (am->am_Type != AMTYPE_APPWINDOW || am->am_NumArgs <= 0) {
 			ReplyMsg(&am->am_Message);

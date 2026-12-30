@@ -107,6 +107,7 @@ const char *fm_err_text(int err) {
 	switch (err) {
 	case 0:                 return "ok";
 	case FM_ERR_NOTFOUND:   return "not found";
+	case FM_ERR_DISK:       return "another disk is in its place";
 	case FM_ERR_EXISTS:     return "already exists";
 	case FM_ERR_PROT:       return "protected";
 	case FM_ERR_NOMEM:      return "out of memory";

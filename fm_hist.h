@@ -7,12 +7,16 @@
 #ifndef FM_HIST_H
 #define FM_HIST_H
 
+#include <exec/types.h>
+
 int fm_hist_init(void); // 0: no memory - Back/Forward stay unavailable
 
 // A location was shown. Ignored when it is the current entry, or when it
 // came from Back/Forward (fm_hist_move). Locations ahead of the current
 // one are dropped first, as in Explorer.
-void fm_hist_push(const char *path);
+// id: the disk it is on (fm_volume_id).
+void fm_hist_push(const char *path, ULONG id);
+ULONG fm_hist_id(int dir); // the disk of the entry fm_hist_peek(dir) gives
 
 // The location dir steps away (-1 back, +1 forward), or 0 if none.
 const char *fm_hist_peek(int dir);

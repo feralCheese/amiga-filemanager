@@ -103,13 +103,13 @@ int fm_provider_browsable(const char *path) {
 }
 
 int fm_provider_roots(char name[][FM_MAX_NAME], char dev[][FM_MAX_DEV],
-		      int max) {
+		      ULONG id[], int max) {
 	int i, n = 0;
 	for (i = 0; i < provider_count && n < max; i++) {
 		int r;
 		if (!providers[i]->roots)
 			continue;
-		r = providers[i]->roots(name + n, dev + n, max - n);
+		r = providers[i]->roots(name + n, dev + n, id + n, max - n);
 		if (r > 0)
 			n += r;
 	}
@@ -195,15 +195,17 @@ int fm_provider_computer(struct fm_root out[], int max) {
 	static char vname[16][FM_MAX_NAME];
 	static char vdev[16][FM_MAX_DEV];
 	static UBYTE st[16];
+	ULONG vid[16];
 	int n, i, j, k;
 
 	if (max > 16)
 		max = 16;
-	n = fm_provider_roots(vname, vdev, max);
+	n = fm_provider_roots(vname, vdev, vid, max);
 	for (i = 0; i < n; i++) {
 		memcpy(out[i].name, vname[i], FM_MAX_NAME);
 		memcpy(out[i].dev, vdev[i], FM_MAX_DEV);
 		out[i].state = FM_DISK_OK;
+		out[i].id = vid[i];
 	}
 	for (i = 0; i < provider_count && n < max; i++) {
 		if (!providers[i]->empty_drives)
@@ -214,6 +216,7 @@ int fm_provider_computer(struct fm_root out[], int max) {
 			out[n].name[FM_MAX_DEV - 1] = 0;
 			memcpy(out[n].dev, vdev[j], FM_MAX_DEV);
 			out[n].state = st[j];
+			out[n].id = 0;
 		}
 	}
 	for (i = 0; i < n; i++)

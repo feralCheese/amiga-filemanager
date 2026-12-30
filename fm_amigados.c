@@ -10,6 +10,8 @@
 #include "fm_amigados.h"
 #include "fm_sys.h"
 #include "fm_doslist.h"
+#include "fm_volume.h"
+#include "fm_str.h"
 
 #include <exec/types.h>
 #include <exec/memory.h>
@@ -535,6 +537,25 @@ static int lock_path(BPTR lock, char *out) {
 	return ok ? 0 : FM_ERR_NOTFOUND;
 }
 
+// The disk's location, which is not always its name (fm_volume.h). typed: what
+// the lock was made from. AmigaDOS does not mount an exact copy of a mounted
+// disk and takes "DF1:" for the disk it copies, in another drive: that is
+// not what was asked for.
+static int lock_location(const char *typed, BPTR lock, char *out) {
+	char p[FM_MAX_NAME], dev[FM_MAX_DEV];
+	int i, r = lock_path(lock, out);
+	if (r)
+		return r;
+	for (i = 0; typed[i] && typed[i] != ':' && i < FM_MAX_NAME - 1; i++)
+		p[i] = typed[i];
+	p[i] = 0;
+	if (fm_doslist_is_drive(p) && fm_doslist_lock_id((LONG)lock, dev)
+	    && dev[0] && fm_name_cmp(p, dev) != 0)
+		return FM_ERR_NOTFOUND;
+	fm_volume_fix((LONG)lock, out);
+	return 0;
+}
+
 static int fm_ados_canonical(const char *in, char *out) {
 	char t[FM_MAX_PATH];
 	int len = 0, colon = -1, k, err = FM_ERR_NOTFOUND;
@@ -563,7 +584,7 @@ static int fm_ados_canonical(const char *in, char *out) {
 		t[k] = save;
 		if (!l)
 			continue;
-		err = lock_path(l, out);
+		err = lock_location(t, l, out);
 		UnLock(l);
 		if (!err && k < len) { // append the rest ("/sub" after an archive)
 			int ol = (int)strlen(out), j = k;
@@ -582,7 +603,7 @@ static int fm_ados_canonical(const char *in, char *out) {
 		l = Lock((CONST_STRPTR)t, ACCESS_READ);
 		t[colon + 1] = save;
 		if (l) {
-			err = lock_path(l, out);
+			err = lock_location(t, l, out);
 			UnLock(l);
 			if (!err) {
 				int ol = (int)strlen(out), j = colon + 1;
@@ -599,8 +620,8 @@ static int fm_ados_canonical(const char *in, char *out) {
 }
 
 static int fm_ados_roots(char name[][FM_MAX_NAME], char dev[][FM_MAX_DEV],
-			 int max) {
-	return fm_doslist_volumes(name, dev, max);
+			 ULONG id[], int max) {
+	return fm_doslist_volumes(name, dev, id, max);
 }
 
 static int fm_ados_empty_drives(char dev[][FM_MAX_DEV], UBYTE state[],

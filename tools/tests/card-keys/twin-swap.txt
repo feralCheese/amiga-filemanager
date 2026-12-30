@@ -1,0 +1,83 @@
+w 60
+k A-l
+n 40 bs
+t DF1:o
+k ret
+w 70
+k A-a
+k A-c
+w 10
+x 1 -
+w 60
+x 1 E
+w 120
+k A-l
+n 40 bs
+t DF1:
+k ret
+w 70
+s
+k A-v
+w 50
+s
+x 1 -
+w 25
+x 1 A
+w 75
+s
+x 1 -
+w 25
+x 1 E
+w 75
+s
+x 1 -
+w 25
+x 1 A
+w 75
+s
+x 1 -
+w 25
+x 1 E
+w 75
+s
+x 1 -
+w 25
+x 1 A
+w 75
+s
+x 1 -
+w 25
+x 1 E
+w 75
+s
+x 1 -
+w 25
+x 1 A
+w 75
+s
+x 1 -
+w 25
+x 1 E
+w 75
+s
+x 1 -
+w 25
+x 1 A
+w 75
+s
+x 1 -
+w 25
+x 1 E
+w 75
+s
+x 1 -
+w 25
+x 1 A
+w 75
+s
+x 1 -
+w 25
+x 1 E
+w 75
+s
+k A-q

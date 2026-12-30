@@ -35,10 +35,19 @@ void fm_doslist_report_console(void);
 
 // Mounted volumes (disk inserted), the treeview's children of the computer
 // root: name[i] is the volume name without ':' ("Workbench1.3"), dev[i] the
-// drive serving it without ':' ("DF1"), or "" if none matches. Returns the
-// count, or a negative FM_ERR_* on failure.
+// drive serving it without ':' ("DF1"), or "" if none matches. A volume that
+// shares its name with another gets its drive as its name too (see
+// fm_volume.h). id[i] tells disks apart (name and creation date), never 0.
+// Returns the count, or a negative FM_ERR_* on failure.
 int fm_doslist_volumes(char name[][FM_MAX_NAME], char dev[][FM_DEV_NAME],
-		       int max);
+		       ULONG id[], int max);
+// The own name of the volume in drive dev (no ':'); 0 if there is none.
+int fm_doslist_volume_in(const char *dev, char *out);
+// The id of the volume lock (a BPTR) is on, and its drive; 0 if unknown.
+ULONG fm_doslist_lock_id(LONG lock, char *dev);
+// 1 if "name:" is the name of some mounted volume or, with drives, a drive.
+int fm_doslist_is_drive(const char *name); // "DF1": a device node
+int fm_doslist_leads_somewhere(const char *name, int drives);
 
 // What kind of drive dev ("DF0", "DH0", no ':') is, FM_DRIVE_*, from its
 // device node: the device driver and DosType in its startup message, its

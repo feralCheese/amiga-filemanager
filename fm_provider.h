@@ -73,6 +73,7 @@ enum fm_err {
 	FM_ERR_NOTEMPTY = -10, // directory not empty
 	FM_ERR_FULL = -11,    // destination full
 	FM_ERR_INUSE = -12,   // object in use (e.g. a drawer held by an assign)
+	FM_ERR_DISK = -13,    // another disk is where the path leads (fm_volume)
 };
 
 struct fm_provider; // opaque; registered implementations (amigados, zip, ...)
@@ -186,7 +187,10 @@ struct fm_provider_ops {
 	// location is "<name>:" (the Amiga path namespace). dev[i] is the
 	// drive or device serving it ("DF0"), or "". Returns the count or
 	// FM_ERR_*.
-	int (*roots)(char name[][FM_MAX_NAME], char dev[][FM_MAX_DEV], int max);
+	// Of two disks that share a name, each has its drive as its name
+	// (fm_volume.h). id[i] tells disks apart, 0 = unknown.
+	int (*roots)(char name[][FM_MAX_NAME], char dev[][FM_MAX_DEV],
+		     ULONG id[], int max);
 
 	// Optional (may be NULL): what kind of drive dev (a roots() dev[]
 	// entry, "DF0") is - FM_DRIVE_* - from what the drive reports, not
@@ -225,6 +229,7 @@ const char *fm_disk_state_text(int state);
 struct fm_root {
 	char name[FM_MAX_NAME]; // the volume, or the drive ("DF1") without a disk
 	char dev[FM_MAX_DEV];   // the drive serving it, "" if none is known
+	ULONG id;               // the disk (see roots()), 0 = none
 	UBYTE kind;             // FM_DRIVE_*
 	UBYTE state;            // FM_DISK_*
 };
@@ -274,7 +279,7 @@ int fm_provider_canonical(const char *in, char *out);
 // All providers' roots (see roots()), in registration order; returns the
 // count (at most max).
 int fm_provider_roots(char name[][FM_MAX_NAME], char dev[][FM_MAX_DEV],
-		      int max);
+		      ULONG id[], int max);
 
 // The computer root's children in the order the tree and the pane show
 // them: mounted volumes and drives without a usable disk, by kind - RAM

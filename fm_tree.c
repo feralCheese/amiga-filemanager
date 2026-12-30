@@ -7,6 +7,7 @@
 #include "fm_prefs.h"
 #include "fm_ops.h"
 #include "fm_sys.h"
+#include "fm_volume.h"
 
 #include <intuition/intuition.h>
 #include <graphics/gfxbase.h>
@@ -37,7 +38,7 @@ struct tnode {
 // beside the nodes rather than in them: only the root's children need
 // them, and bytes per node would cost the baseline tree nodes. Set by
 // load_volumes.
-struct vol_info { UWORD node; UBYTE kind, state; };
+struct vol_info { ULONG id; UWORD node; UBYTE kind, state; };
 static struct vol_info vol_kind[MAX_VOLUMES];
 static int nvol_kind;
 
@@ -351,7 +352,7 @@ static int load_children(UWORD n) {
 }
 
 // What the last load_volumes() changed (fm_tree_refresh_volumes).
-static int vol_changed;
+static int vol_changed, vol_moved;
 static char vol_added[FM_MAX_NAME], vol_removed[FM_MAX_NAME];
 
 static void copy_name(char *dst, const char *src) {
@@ -383,7 +384,7 @@ static void load_volumes(void) {
 	int n = fm_provider_computer(r, MAX_VOLUMES), i, k = 0, nold = nvol_kind;
 	UWORD c, next, *link;
 
-	vol_changed = 0;
+	vol_changed = vol_moved = 0;
 	vol_added[0] = vol_removed[0] = 0;
 	memcpy(old, vol_kind, sizeof(old));
 	nvol_kind = 0;
@@ -396,12 +397,37 @@ static void load_volumes(void) {
 		nodes[c].flags &= ~TN_SEEN;
 	for (i = 0; i < n; i++) {
 		int nodisk = r[i].state != FM_DISK_OK, j;
-		c = find_root(r[i].name, nodisk);
+		if (nodisk) {
+			c = find_root(r[i].name, 1);
+		} else {
+			// The same disk as before, wherever it is and whatever
+			// its location is now (change same-name-disks).
+			c = NONE;
+			for (j = 0; j < nold; j++)
+				if (old[j].id == r[i].id && r[i].id
+				    && !(nodes[old[j].node].flags & TN_SEEN)) {
+					c = old[j].node;
+					if (name_cmp(nodes[c].dev, r[i].dev) == 0)
+						break;
+				}
+			// Floppies are told apart strictly; other handlers may
+			// not keep a creation date.
+			if (c == NONE && r[i].kind != FM_DRIVE_FLOPPY) {
+				c = find_root(r[i].name, 0);
+				if (c != NONE && (nodes[c].flags & TN_SEEN))
+					c = NONE;
+			}
+			if (c != NONE && name_cmp(nodes[c].name, r[i].name)) {
+				copy_name(nodes[c].name, r[i].name);
+				vol_moved = vol_changed = 1;
+			}
+		}
 		if (c == NONE) {
 			c = add_child(0, r[i].name);
 			if (c != NONE) {
 				vol_changed = 1;
-				if (!nodisk && !vol_added[0])
+				if (!nodisk && !vol_added[0]
+				    && !fm_volume_name(r[i].name, vol_added))
 					copy_name(vol_added, r[i].name);
 			}
 		} else if (nodisk) { // "No disk" -> "Not a DOS disk"?
@@ -415,6 +441,7 @@ static void load_volumes(void) {
 		if (nodisk) // no children: no expander, nothing to read
 			nodes[c].flags |= TN_NODISK | TN_LOADED;
 		vol_kind[nvol_kind].node = c;
+		vol_kind[nvol_kind].id = r[i].id;
 		vol_kind[nvol_kind].kind = r[i].kind;
 		vol_kind[nvol_kind++].state = r[i].state;
 		order[k++] = c;
@@ -473,8 +500,33 @@ int fm_tree_node_drive(UWORD n, char *dev) {
 	return 1;
 }
 
+// Select the volume called name in drive dev. 0 if it is not there (yet).
+int fm_tree_select_drive(const char *dev, const char *name) {
+	char v[FM_MAX_NAME];
+	UWORD c;
+	for (c = nodes[0].child; c != NONE; c = nodes[c].next)
+		if (!(nodes[c].flags & TN_NODISK)
+		    && name_cmp(nodes[c].dev, dev) == 0
+		    && fm_volume_name(dev, v) && name_cmp(v, name) == 0) {
+			selected = c;
+			return 1;
+		}
+	return 0;
+}
+
 int fm_tree_selected_disk(void) {
 	return fm_tree_node_disk(selected);
+}
+
+ULONG fm_tree_path_id(const char *path) {
+	char nm[FM_MAX_NAME];
+	const struct vol_info *v;
+	int i;
+	for (i = 0; path[i] && path[i] != ':' && i < FM_MAX_NAME - 1; i++)
+		nm[i] = path[i];
+	nm[i] = 0;
+	v = path[i] == ':' ? vol_of(find_root(nm, 0)) : 0;
+	return v ? v->id : 0;
 }
 
 int fm_tree_path_disk(const char *path) {
@@ -496,7 +548,8 @@ int fm_tree_refresh_volumes(char *added, char *removed) {
 		copy_name(added, vol_added);
 	if (removed)
 		copy_name(removed, vol_removed);
-	return (vol_changed ? 1 : 0) | (selected != before ? 2 : 0);
+	return (vol_changed ? 1 : 0) | (selected != before ? 2 : 0)
+	       | (vol_moved ? 4 : 0);
 }
 
 static void refresh_node(UWORD n) {
@@ -822,8 +875,14 @@ static void draw_ticon(WORD x, WORD y, WORD h, int kind, UBYTE fg, int sel) {
 // A node's label: "Name", "Work: (DH0:)", "!" after an unreadable one.
 static int label_of(UWORD n, char *line) { // line: 80 bytes
 	int len = 0;
-	const char *s, *d;
-	for (s = nodes[n].name; *s && len < 60; s++)
+	const char *s = nodes[n].name, *d;
+	char v[FM_MAX_NAME];
+	// A disk reached by its drive, as another one has its name too.
+	if ((nodes[n].flags & (TN_VOLUME | TN_NODISK)) == TN_VOLUME
+	    && name_cmp(nodes[n].name, nodes[n].dev) == 0
+	    && fm_volume_name(nodes[n].dev, v))
+		s = v;
+	for (; *s && len < 60; s++)
 		line[len++] = *s;
 	if (nodes[n].flags & TN_VOLUME)
 		line[len++] = ':';

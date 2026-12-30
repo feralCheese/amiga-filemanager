@@ -1,0 +1,49 @@
+w 60
+k A-l
+n 40 bs
+t DF1:
+k ret
+w 70
+k A-s
+w 40
+s
+k esc
+w 10
+k A-l
+n 40 bs
+t DF2:
+k ret
+w 70
+k A-s
+w 40
+s
+k esc
+w 10
+k A-l
+n 40 bs
+t DF1:d
+k ret
+w 70
+k A-a
+k A-t
+w 40
+s
+k down
+k down
+k down
+w 5
+s
+k esc
+w 15
+k A-l
+n 40 bs
+t Twin:
+k ret
+w 70
+k A-l
+n 40 bs
+t twin:d
+k ret
+w 70
+s
+k A-q

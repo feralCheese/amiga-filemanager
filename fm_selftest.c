@@ -1410,7 +1410,11 @@ done:
 //               a character; A- with right Amiga, S- with Shift
 //   n count name     the key count times
 //   m x y       pointer to a place on the screen, y in half lines;  c   click there
+//   d, u        the button down, and up again (m between them drags)
+//   o x y dir|name   as if Workbench dropped that file at x y in the window
 //   w tenths    wait;  s   hold still for a screenshot
+//   x option value   change WinUAE's configuration: floppy1 "FILE" inserts a
+//               disk into DF1:, floppy1 "" takes it out
 //   F           (first line) the system font is topaz 9, as Font prefs can
 //               set it on 2.0+: the tallest one the cards are made for
 // When the script is through and the program has quit, DF0:result.txt is
@@ -1425,6 +1429,9 @@ done:
 
 static char keys_text[4000];
 static volatile int keys_done;
+static UWORD keys_held; // the mouse button, while "d" holds it
+static struct MsgPort keys_mark;
+static int keys_mine;   // (a second File Manager leaves the script alone)
 static struct Task keys_task;
 static UBYTE keys_stack[4096] __attribute__((aligned(4)));
 static struct MsgPort keys_port;
@@ -1446,6 +1453,9 @@ static void keys_event(UBYTE cls, UWORD code, UWORD qual, WORD x, WORD y) {
 	ie.ie_Qualifier = qual;
 	ie.ie_X = x;
 	ie.ie_Y = y;
+	keys_tr.tr_node.io_Command = TR_GETSYSTIME; // else 1.3 sees double clicks
+	DoIO((struct IORequest *)&keys_tr);
+	ie.ie_TimeStamp = keys_tr.tr_time;
 	keys_io.io_Command = IND_WRITEEVENT;
 	keys_io.io_Data = &ie;
 	keys_io.io_Length = sizeof(ie);
@@ -1477,6 +1487,25 @@ static int keys_raw(char c, int *shift) {
 		if (up[i] == c)
 			return i;
 	return 0x40;
+}
+
+// WinUAE's trap for programs in the emulated Amiga, function 82: change the
+// configuration (as its uae-configuration command does).
+static UWORD keys_trap;
+static ULONG keys_uae_result;
+static void keys_uae(const char *p) {
+	static char opt[300], res[64];
+	ULONG (*trap)(ULONG, ...) = (ULONG (*)(ULONG, ...))0xF0FF60;
+	int n = 0;
+	while (p[n] >= ' ' && n < (int)sizeof(opt) - 1) {
+		opt[n] = p[n];
+		n++;
+	}
+	opt[n] = 0;
+	keys_trap = *(volatile UWORD *)0xF0FF60;
+	if (keys_trap != 0xA00E)
+		return; // no such emulator, or its boot ROM is off
+	keys_uae_result = trap(82, (ULONG)-1, opt, (ULONG)n, res, (ULONG)sizeof(res));
 }
 
 static int keys_num(const char **p) {
@@ -1543,7 +1572,7 @@ static void keys_run(void) {
 		case 'n': n = keys_num(&p); keys_named(p, n); break;
 		case 'm':
 			n = keys_num(&p);
-			keys_event(IECLASS_POINTERPOS, 0, 0, (WORD)n,
+			keys_event(IECLASS_POINTERPOS, 0, keys_held, (WORD)n,
 				   (WORD)keys_num(&p));
 			keys_wait(2);
 			break;
@@ -1555,8 +1584,28 @@ static void keys_run(void) {
 				   IEQUALIFIER_RELATIVEMOUSE, 0, 0);
 			keys_wait(3);
 			break;
+		case 'd':
+			keys_event(IECLASS_RAWMOUSE, IECODE_LBUTTON,
+				   IEQUALIFIER_RELATIVEMOUSE | IEQUALIFIER_LEFTBUTTON, 0, 0);
+			keys_held = IEQUALIFIER_LEFTBUTTON;
+			keys_wait(3);
+			break;
+		case 'u':
+			keys_held = 0;
+			keys_event(IECLASS_RAWMOUSE, IECODE_LBUTTON | IECODE_UP_PREFIX,
+				   IEQUALIFIER_RELATIVEMOUSE, 0, 0);
+			keys_wait(3);
+			break;
+		case 'o': { // (seen at the next event: a tick or the pointer)
+			extern const char *volatile fm_wb_test_drop;
+			fm_wb_test_drop = p;
+			keys_event(IECLASS_POINTERPOS, 0, 0, 300, 300);
+			keys_press(0x60, 0); // a Shift alone
+			break;
+		}
 		case 'w': keys_wait((ULONG)keys_num(&p)); break;
 		case 's': keys_wait(25); break;
+		case 'x': keys_uae(p); break;
 		}
 		while (*p && *p != '\n')
 			p++;
@@ -1571,8 +1620,19 @@ static void keys_run(void) {
 }
 
 void fm_selftest_keys_start(void) {
-	BPTR fh = Open((CONST_STRPTR)"DF0:keys.txt", MODE_OLDFILE);
-	LONG n = fh ? Read(fh, keys_text, sizeof(keys_text) - 1) : 0;
+	BPTR fh;
+	LONG n;
+	Forbid();
+	if (!FindPort((CONST_STRPTR)"fm keys")) {
+		keys_mark.mp_Node.ln_Name = (char *)"fm keys";
+		AddPort(&keys_mark);
+		keys_mine = 1;
+	}
+	Permit();
+	if (!keys_mine)
+		return;
+	fh = Open((CONST_STRPTR)"DF0:keys.txt", MODE_OLDFILE);
+	n = fh ? Read(fh, keys_text, sizeof(keys_text) - 1) : 0;
 	if (fh)
 		Close(fh);
 	keys_text[n > 0 ? n : 0] = 0;
@@ -1597,11 +1657,19 @@ void fm_selftest_keys_start(void) {
 
 void fm_selftest_keys_end(void) {
 	BPTR fh;
+	if (!keys_mine)
+		return;
 	while (!keys_done)
 		Delay(5);
+	RemPort(&keys_mark);
 	fh = Open((CONST_STRPTR)"DF0:result.txt", MODE_NEWFILE);
 	if (fh) {
-		Write(fh, (APTR)"END\n", 4);
+		static char t[] = "END trap 0000 result 0\n";
+		int i;
+		for (i = 0; i < 4; i++)
+			t[9 + i] = "0123456789ABCDEF"[keys_trap >> (12 - 4 * i) & 15];
+		t[21] = (char)('0' + keys_uae_result % 10);
+		Write(fh, (APTR)t, sizeof(t) - 1);
 		Close(fh);
 	}
 }

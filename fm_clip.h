@@ -25,6 +25,7 @@ struct fm_clip_head {
 	ULONG bytes;
 	char provider[16];
 	char dir[FM_MAX_PATH];
+	ULONG disk; // the disk dir is on (fm_volume_id), 0 = not known
 };
 
 struct fm_clip_entry {

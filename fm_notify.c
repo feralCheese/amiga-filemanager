@@ -11,6 +11,7 @@
 #include "fm_notify.h"
 #include "fm_provider.h"
 #include "fm_ops.h" // fm_path_same
+#include "fm_doslist.h"
 
 #include <exec/ports.h>
 #include <exec/memory.h>
@@ -34,6 +35,7 @@ static struct NotifyRequest nreq;
 static BYTE sig = -1;
 static UBYTE open_ok, timer_out, active;
 static UBYTE changed, recent;
+static BPTR root; // see hold_root
 // Allocated by fm_notify_open (2.0+ only: nothing on the baseline).
 static char *watched;  // what the request is for (nr_Name), FM_MAX_PATH
 static char *location; // the location asked for, FM_MAX_PATH
@@ -109,6 +111,10 @@ static void stop(void) {
 		EndNotify(&nreq);
 		active = 0;
 	}
+	if (root) {
+		UnLock(root); // after EndNotify: see hold_root
+		root = 0;
+	}
 	drain(0); // messages sent before EndNotify still need a reply
 	changed = recent = 0;
 	watched[0] = 0;
@@ -154,6 +160,33 @@ static void target_of(const char *loc, char *out) {
 	out[k] = 0;
 }
 
+// A watched floppy also gets a lock on its root. Taken out of the drive
+// with only a watch on it, a disk stays in the DOS list for good (seen on
+// 3.2: EndNotify does not free it), and AmigaDOS then takes the next disk
+// in that drive for it. Giving back the last lock on an absent disk does
+// free it. The root, not the drawer: that must stay free to be deleted.
+static void hold_root(void) {
+	struct Process *me = (struct Process *)FindTask(0);
+	APTR win = me->pr_WindowPtr;
+	char r[FM_MAX_NAME + 1], dev[FM_DEV_NAME];
+	int i;
+	for (i = 0; watched[i] && watched[i] != ':' && i < FM_MAX_NAME - 1; i++)
+		r[i] = watched[i];
+	if (watched[i] != ':')
+		return;
+	r[i] = ':';
+	r[i + 1] = 0;
+	me->pr_WindowPtr = (APTR)-1; // no requester
+	root = Lock((CONST_STRPTR)r, ACCESS_READ);
+	me->pr_WindowPtr = win;
+	dev[0] = 0;
+	if (root && (!fm_doslist_lock_id(root, dev) || !dev[0]
+		     || fm_doslist_drive_kind(dev) != FM_DRIVE_FLOPPY)) {
+		UnLock(root);
+		root = 0;
+	}
+}
+
 void fm_notify_watch(const char *path) {
 	static char t[FM_MAX_PATH];
 	int i;
@@ -175,6 +208,7 @@ void fm_notify_watch(const char *path) {
 	nreq.nr_Name = (STRPTR)watched;
 	nreq.nr_Flags = NRF_SEND_MESSAGE;
 	nreq.nr_stuff.nr_Msg.nr_Port = &port;
+	hold_root();
 	active = StartNotify(&nreq) ? 1 : 0; // 0: this file system cannot
 }
 

@@ -12,6 +12,7 @@
 # taken from the WB1.3 disk image in winuae\ (it stays on this machine).
 param([Parameter(ValueFromRemainingArguments)][string[]]$Names, [switch]$Time, [switch]$Keep, [int]$Timeout = 540)
 $ErrorActionPreference = 'Stop'
+. "$PSScriptRoot\quiet.ps1"
 $machines = [ordered]@{
 	a500  = '68000', 'A500-512K.uae'          # KS1.3, 512K
 	a1200 = '68000', 'A1200-KS32.uae'         # KS3.2 (in spite of the ROM file's name)
@@ -61,8 +62,8 @@ $runs = foreach ($n in $Names) {
 	$st = "$stage-$n"; if (Test-Path $st) { Remove-Item -Recurse -Force $st }
 	Copy-Item -Recurse $stage $st
 	New-BootAdf "$root\out\dates-$cpu\FileManager" $adf $st ($cpu -eq '68000')
-	(Get-Content "$uae\$base") | Where-Object { $_ -notmatch '^(floppy1|hardfile2|uaehf0)=' } |
-		ForEach-Object { $_ -replace '^floppy0=.*', "floppy0=$adf" } | Set-Content -Encoding ascii $cfg
+	(@((Get-Content "$uae\$base") | Where-Object { $_ -notmatch '^(floppy1|hardfile2|uaehf0)=' -and $_ -notmatch $quietDrop } |
+		ForEach-Object { $_ -replace '^floppy0=.*', "floppy0=$adf" }) + $quietCfg) | Set-Content -Encoding ascii $cfg
 	$p = Start-Process 'C:\Program Files\WinUAE\winuae64.exe' -PassThru -ArgumentList $cfg
 	@{ n = $n; p = $p; adf = $adf; cfg = $cfg; res = "$root\obj\dates-$n.txt"; done = $false }
 }
@@ -70,7 +71,7 @@ foreach ($r in $runs) { Remove-Item $r.res -ErrorAction SilentlyContinue }
 $end = (Get-Date).AddSeconds($Timeout)
 try {
 	while (($runs | Where-Object { -not $_.done }) -and (Get-Date) -lt $end) {
-		Start-Sleep 5
+		foreach ($z in 1..25) { Start-Sleep -Milliseconds 200; Restore-Focus @($runs | ForEach-Object { $_.p.Id }) }
 		foreach ($r in $runs) {
 			if ($r.done) { continue }
 			cmd /c "python -I `"$PSScriptRoot\adf-get.py`" `"$($r.adf)`" result.txt `"$($r.res)`" >nul 2>nul"

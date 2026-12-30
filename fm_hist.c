@@ -12,6 +12,7 @@
 
 static char *buf;            // paths, NUL-terminated, back to back
 static UWORD off[HIST_MAX];  // where each starts
+static ULONG ids[HIST_MAX];  // the disk each is on (fm_volume.h)
 static UWORD end;            // bytes used
 static int n, cur = -1;
 
@@ -28,19 +29,21 @@ static void remove_at(int i) {
 	UWORD a = off[i], b = (UWORD)(i + 1 < n ? off[i + 1] : end), d = b - a;
 	int k;
 	memmove(buf + a, buf + b, (unsigned long)(end - b));
-	for (k = i; k + 1 < n; k++)
+	for (k = i; k + 1 < n; k++) {
 		off[k] = (UWORD)(off[k + 1] - d);
+		ids[k] = ids[k + 1];
+	}
 	end = (UWORD)(end - d);
 	n--;
 	if (cur > i || cur >= n)
 		cur--;
 }
 
-void fm_hist_push(const char *path) {
+void fm_hist_push(const char *path, ULONG id) {
 	int l;
 	if (!buf)
 		return;
-	if (cur >= 0 && fm_path_same(buf + off[cur], path)
+	if (cur >= 0 && ids[cur] == id && fm_path_same(buf + off[cur], path)
 	    && !!buf[off[cur]] == !!path[0])
 		return;
 	while (n > cur + 1) // drop what was ahead
@@ -51,6 +54,7 @@ void fm_hist_push(const char *path) {
 	while (n && (n >= HIST_MAX || end + l > HIST_BYTES))
 		remove_at(0); // forget the oldest
 	off[n] = end;
+	ids[n] = id;
 	memcpy(buf + end, path, (unsigned long)l);
 	end = (UWORD)(end + l);
 	cur = n++;
@@ -59,6 +63,10 @@ void fm_hist_push(const char *path) {
 const char *fm_hist_peek(int dir) {
 	int i = cur + dir;
 	return buf && cur >= 0 && i >= 0 && i < n ? buf + off[i] : 0;
+}
+
+ULONG fm_hist_id(int dir) {
+	return fm_hist_peek(dir) ? ids[cur + dir] : 0;
 }
 
 int fm_hist_can(int dir) {

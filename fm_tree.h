@@ -58,6 +58,13 @@ int fm_tree_select_parent(void);
 // root). added/removed (FM_MAX_NAME, may be 0) get the name of a volume
 // that appeared / went away, or "".
 int fm_tree_refresh_volumes(char *added, char *removed);
+// ... | 4: a disk is now reached another way ("Twin:" is "DF1:"): paths of
+// nodes changed (change same-name-disks).
+// Select the volume called name in drive dev. 0 if it is not there (yet).
+// The disk (fm_volume.h) that path, as the tree gives it, is on: also right
+// when a disk of the same name has arrived that the tree has not seen yet.
+ULONG fm_tree_path_id(const char *path);
+int fm_tree_select_drive(const char *dev, const char *name);
 
 // Path of the selected node ("DF0:", "Work:Docs/Old"); "" for the computer
 // root. Returns 1 when it is a directory, 0 for the root.

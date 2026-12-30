@@ -1,0 +1,14 @@
+w 60
+k A-l
+n 40 bs
+t DF1:
+k ret
+w 70
+o 400 200 DF2:d|only_B
+w 60
+s
+m 300 300
+o 60 60 DF2:o|single_B
+w 60
+s
+k A-q

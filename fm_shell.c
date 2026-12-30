@@ -59,13 +59,14 @@ static int native(const char *dir) {
 static int find_newcli(char *out) {
 	static char vname[MAX_VOLUMES][FM_MAX_NAME];
 	static char vdev[MAX_VOLUMES][FM_MAX_DEV];
+	ULONG vid[MAX_VOLUMES];
 	int n, i;
 
 	if (exists("C:NewCLI")) {
 		memcpy(out, "C:NewCLI", 9);
 		return 1;
 	}
-	n = fm_provider_roots(vname, vdev, MAX_VOLUMES);
+	n = fm_provider_roots(vname, vdev, vid, MAX_VOLUMES);
 	for (i = 0; i < n; i++) {
 		int l = 0;
 		const char *v = vname[i];

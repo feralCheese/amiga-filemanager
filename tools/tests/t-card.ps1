@@ -7,10 +7,14 @@
 # card-disk.py; afterwards winuae\fm-card-<tag>-<machine>-data.adf (and
 # fm-card-<tag>-orig.adf) are left for "card-disk.py check".
 # Different frames of the window are kept as %TEMP%\fm-shots\<tag>_<machine>_NN.png.
+# -Disks A,B,-: other data disks (twin-disk.py) in DF1:, DF2:, ... ("-": empty).
+# In the script "x 1 B" puts disk B into DF1: and "x 1 -" takes the disk out.
+# Afterwards they are winuae\fm-card-<tag>-<machine>-d<letter>.adf.
+# -Two: a second File Manager is started too, and clipboard.device is there.
 # -Report: the program prints its memory audit at the end (FM_REPORT).
 # -Protect write-protects DF1:; -Font9: the program sees topaz 9. -Src builds another source tree.
 param([Parameter(Mandatory)][string]$Keys, [string[]]$Machine = @('a500'), [string]$Tag = 'card',
-      [switch]$Ntsc, [switch]$Protect, [switch]$Font9, [switch]$Report, [switch]$NoBuild, [string]$Src, [int]$Timeout = 420)
+      [switch]$Ntsc, [switch]$Protect, [switch]$Font9, [switch]$Report, [switch]$NoBuild, [switch]$Two, [string]$Disks, [string]$Src, [int]$Timeout = 420)
 $ErrorActionPreference = 'Stop'
 $rep = if ($Report) { '-report' } else { '' }; $def = if ($Report) { ' -DFM_REPORT' } else { '' }
 $Machine = $Machine -split ','
@@ -29,7 +33,13 @@ $uae  = 'C:\RetroDev\projects\amiga\winuae'
 $shots = if ($env:FM_SHOTS) { $env:FM_SHOTS } else { Join-Path $env:TEMP 'fm-shots' }
 New-Item -ItemType Directory -Force $shots | Out-Null
 $env:PATH = "$ext;$ext\opt\bin;$env:PATH"
-$foreign = Get-Process winuae64 -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowTitle -notmatch '\[fm-(card|dates)-' }
+. "$PSScriptRoot\quiet.ps1"
+# (one that is just starting has no title yet: look twice)
+foreach ($try in 1..6) {
+	$foreign = Get-Process winuae64 -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowTitle -notmatch '\[fm-(card|dates|boot)-' }
+	if (-not $foreign -or @($foreign | Where-Object { $_.MainWindowTitle }).Count) { break }
+	Start-Sleep 2
+}
 if ($foreign) { throw 'WinUAE is running: close it first.' }
 Add-Type -AssemblyName System.Drawing
 Add-Type @"
@@ -85,7 +95,12 @@ Copy-Item $Keys "$work\boot\keys.txt"
 [IO.File]::WriteAllText("$work\boot\keys.txt", ((Get-Content -Raw $Keys) -replace "`r`n", "`n"))
 if ($Font9) { [IO.File]::WriteAllText("$work\boot\keys.txt", "F`n" + [IO.File]::ReadAllText("$work\boot\keys.txt")) }
 & python -I "$PSScriptRoot\adf-get.py" "$uae\test-df1-wb13.adf" 'l/Ram-Handler' "$work\boot\l\Ram-Handler"
+if ($Two) {
+	New-Item -ItemType Directory -Force "$work\boot\c", "$work\boot\devs\clipboards" | Out-Null
+	foreach ($f in 'c/Run', 'devs/clipboard.device') { & python -I "$PSScriptRoot\adf-get.py" "$uae\workbench-boot.adf" $f "$work\boot\$f"; if ($LASTEXITCODE) { throw "$f not found" } }
+}
 & python "$PSScriptRoot\card-disk.py" stage "$work\data"
+if ($Disks) { & python "$PSScriptRoot\twin-disk.py" make $work; if ($LASTEXITCODE) { throw 'twin-disk.py failed' } }
 $orig = "$uae\fm-card-$Tag-orig.adf"
 Exe2Adf "$work\data\b\plain" "$work\orig.adf" 'CARD' "$work\data"
 & python "$PSScriptRoot\card-disk.py" mark "$work\orig.adf"
@@ -97,10 +112,26 @@ $runs = foreach ($m in $Machine) {
 	Copy-Item -Force $orig "$b-data.adf"
 	if ($Protect) { Set-ItemProperty "$b-data.adf" IsReadOnly $true }
 	$stage = "$work\boot-$m"; Copy-Item -Recurse "$work\boot" $stage
+	if ($Disks) { # "x 1 B" -> the machine's own copy of disk B
+		$t = [IO.File]::ReadAllText("$stage\keys.txt") -replace '(?m)^x (\d) -$', 'x floppy$1 ""'
+		$t = [regex]::Replace($t, '(?m)^x (\d) ([A-F])$', { param($q) ("x floppy{0} `"{1}-d{2}.adf`"" -f $q.Groups[1].Value, ($b -replace '\\', '/'), $q.Groups[2].Value) })
+		[IO.File]::WriteAllText("$stage\keys.txt", $t)
+	}
 	New-BootAdf "$root\out\card$rep-$cpu\FileManager" "$b.adf" $stage ($cpu -eq '68000')
+	if ($Two) {
+		& python -I "$PSScriptRoot\..\adfdisk.py" startup "$b.adf" 'Run FileManager' 'FileManager'
+		if ($LASTEXITCODE) { throw 'startup-sequence failed' }
+	}
 	$cfg = (Get-Content "$uae\$base") | Where-Object { $_ -notmatch '^(floppy1|hardfile2|uaehf0|filesystem2|uaehf1|ntsc)=' } |
 		ForEach-Object { $_ -replace '^floppy0=.*', "floppy0=$b.adf" }
-	$cfg += "floppy1=$b-data.adf"
+	if ($Disks) {
+		$cfg = @($cfg | Where-Object { $_ -notmatch '^(floppy[123]type|nr_floppies|boot_rom_uae|uaeboard)=' }) + 'boot_rom_uae=full', 'floppy_speed=100'
+		foreach ($l in 'ABCDEF'.ToCharArray()) { Copy-Item -Force "$work\d$l.adf" "$b-d$l.adf" }
+		$i = 0
+		foreach ($d in ($Disks -split ',')) { $i++; $cfg += "floppy${i}type=0", "floppy$i=$(if ($d -ne '-') { "$b-d$d.adf" })" }
+		$cfg += "nr_floppies=$($i + 1)"
+	} else { $cfg += "floppy1=$b-data.adf" }
+	$cfg = @($cfg | Where-Object { $_ -notmatch $quietDrop }) + $quietCfg
 	if ($Ntsc) { $cfg += 'ntsc=true' }
 	$cfg | Set-Content -Encoding ascii "$b.uae"
 	Get-ChildItem $shots -Filter "${Tag}_${m}_*.png" | Remove-Item
@@ -109,7 +140,8 @@ $runs = foreach ($m in $Machine) {
 $end = (Get-Date).AddSeconds($Timeout); $k = 0
 try {
 	while (($runs | Where-Object { -not $_.done }) -and (Get-Date) -lt $end) {
-		Start-Sleep -Milliseconds 700; $k++
+		foreach ($z in 1..7) { Start-Sleep -Milliseconds 100; Restore-Focus @($runs | ForEach-Object { $_.p.Id }) }
+		$k++
 		foreach ($r in $runs) {
 			if ($r.done) { continue }
 			Frame $r

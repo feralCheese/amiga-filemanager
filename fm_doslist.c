@@ -10,6 +10,7 @@
 // or longwords through an odd address (68000 address error).
 #include "support/gcc8_c_support.h"
 #include "fm_doslist.h"
+#include "fm_str.h"
 #include "fm_sys.h"
 
 #include <exec/types.h>
@@ -168,13 +169,66 @@ void fm_doslist_report_console(void) {
 
 // ---- mounted volumes (tree roots, task 3.2) ---------------------------------
 
+static int same_ci(const char *a, const char *b); // (below)
+static int readable(ULONG a);
+
+// A volume node's id: its name (case ignored) and creation date.
+static ULONG volume_id(const struct DosList *v) {
+	const struct DateStamp *d = &v->dol_misc.dol_volume.dol_VolumeDate;
+	char nm[FM_MAX_NAME];
+	ULONG h = 5381;
+	int i;
+	copy_bstr(v->dol_Name, nm, FM_MAX_NAME);
+	for (i = 0; nm[i]; i++)
+		h = h * 33 + (UBYTE)fm_lower((UBYTE)nm[i]);
+	h = h * 33 + (ULONG)d->ds_Days;
+	h = h * 33 + (ULONG)d->ds_Minute;
+	h = h * 33 + (ULONG)d->ds_Tick;
+	return h ? h : 1;
+}
+
+// The device node served by task, its name into dev ("" if none). Forbid().
+static void drive_of_task(struct MsgPort *task, char *dev) {
+	BPTR q = (BPTR)(head_addr >> 2);
+	int g = 0;
+	dev[0] = 0;
+	while (q != 0 && g++ < DOSLIST_MAX_NODES) {
+		struct DosList *d = (struct DosList *)addr_of(q);
+		if (d->dol_Type == FM_DOSL_DEVICE && d->dol_Task == task) {
+			copy_bstr(d->dol_Name, dev, FM_DEV_NAME);
+			return;
+		}
+		q = d->dol_Next;
+	}
+}
+
+// 1 if volume v is no longer in the drive of the handler at port, though the
+// DOS list says so. From 2.0 on a file system keeps a removed disk's node
+// alive while a program watches a drawer on it (StartNotify), as this one
+// does for the drawer it shows: AmigaDOS then takes the next disk in that
+// drive for it. The handler answers from what it knows; no disk is read.
+static int volume_gone(struct MsgPort *port, const struct DosList *v) {
+	static struct InfoData inf __attribute__((aligned(4)));
+	if (DOSBase->dl_lib.lib_Version < 36)
+		return 0;
+	memset(&inf, 0, sizeof(inf));
+	if (!fm_doslist_packet(port, ACTION_DISK_INFO, (LONG)((ULONG)&inf >> 2), 0))
+		return 0;
+	return inf.id_DiskType == ID_NO_DISK_PRESENT
+	       || (inf.id_VolumeNode
+		   && (struct DosList *)addr_of(inf.id_VolumeNode) != v);
+}
+
 int fm_doslist_volumes(char name[][FM_MAX_NAME], char dev[][FM_DEV_NAME],
-		       int max) {
-	int count = 0, guard = 0;
+		       ULONG id[], int max) {
+	struct { struct MsgPort *task; struct DosList *node; } vol[16];
+	int count = 0, guard = 0, i, j, k;
 	BPTR p;
 
 	if (!DOSBase)
 		return FM_ERR_NOMEM;
+	if (max > 16)
+		max = 16;
 	Forbid();
 	if (!fm_doslist_find()) {
 		Permit();
@@ -188,28 +242,107 @@ int fm_doslist_volumes(char name[][FM_MAX_NAME], char dev[][FM_DEV_NAME],
 		// whose disk was removed stays listed with dol_Task == NULL.
 		if (v->dol_Type == FM_DOSL_VOLUME && v->dol_Task
 			&& copy_bstr(v->dol_Name, name[count], FM_MAX_NAME) > 0) {
-			// The drive is the device node served by the same handler.
-			BPTR q = (BPTR)(head_addr >> 2);
-			int g = 0;
-			dev[count][0] = 0;
-			while (q != 0 && g++ < DOSLIST_MAX_NODES) {
-				struct DosList *d = (struct DosList *)addr_of(q);
-				if (d->dol_Type == FM_DOSL_DEVICE
-					&& d->dol_Task == v->dol_Task) {
-					copy_bstr(d->dol_Name, dev[count],
-						  FM_DEV_NAME);
-					break;
-				}
-				q = d->dol_Next;
-			}
+			drive_of_task(v->dol_Task, dev[count]);
+			id[count] = volume_id(v);
+			vol[count].task = v->dol_Task;
+			vol[count].node = v;
 			count++;
 		}
 		p = v->dol_Next;
 	}
 	Permit();
+	for (i = 0; i < count; i++) // disks that have left their floppy drive
+		if (dev[i][0] && fm_doslist_drive_kind(dev[i]) == FM_DRIVE_FLOPPY
+		    && volume_gone(vol[i].task, vol[i].node)) {
+			count--;
+			for (k = i--; k < count; k++) {
+				memcpy(name[k], name[k + 1], FM_MAX_NAME);
+				memcpy(dev[k], dev[k + 1], FM_DEV_NAME);
+				id[k] = id[k + 1];
+				vol[k] = vol[k + 1];
+			}
+		}
+	// Volumes that share a name are reached through their drives.
+	{
+		UBYTE twin[16];
+		for (i = 0; i < count; i++)
+			for (twin[i] = 0, j = 0; j < count; j++)
+				if (i != j && same_ci(name[i], name[j]))
+					twin[i] = 1;
+		for (i = 0; i < count; i++)
+			if (twin[i] && dev[i][0]) {
+				memset(name[i], 0, FM_MAX_NAME);
+				memcpy(name[i], dev[i], FM_DEV_NAME);
+			}
+	}
 	return count;
 }
 
+int fm_doslist_volume_in(const char *dev, char *out) {
+	char d[FM_DEV_NAME];
+	int guard = 0, found = 0;
+	BPTR p;
+	if (!DOSBase || !dev[0])
+		return 0;
+	Forbid();
+	if (fm_doslist_find())
+		for (p = (BPTR)(head_addr >> 2); p && !found
+		     && guard++ < DOSLIST_MAX_NODES;) {
+			struct DosList *v = (struct DosList *)addr_of(p);
+			if (v->dol_Type == FM_DOSL_VOLUME && v->dol_Task) {
+				drive_of_task(v->dol_Task, d);
+				if (same_ci(d, dev))
+					found = copy_bstr(v->dol_Name, out, FM_MAX_NAME) > 0;
+			}
+			p = v->dol_Next;
+		}
+	Permit();
+	return found;
+}
+
+ULONG fm_doslist_lock_id(LONG lock, char *dev) {
+	struct FileLock *fl = (struct FileLock *)addr_of(lock);
+	struct DosList *v;
+	ULONG id = 0;
+	dev[0] = 0;
+	if (!DOSBase || !lock || !readable((ULONG)fl) || !fl->fl_Volume)
+		return 0;
+	Forbid();
+	v = (struct DosList *)addr_of(fl->fl_Volume);
+	if (fm_doslist_find() && readable((ULONG)v)
+	    && v->dol_Type == FM_DOSL_VOLUME && v->dol_Task) {
+		id = volume_id(v);
+		drive_of_task(v->dol_Task, dev);
+	}
+	Permit();
+	return id;
+}
+
+int fm_doslist_is_drive(const char *name) {
+	return fm_doslist_leads_somewhere(name, 2);
+}
+
+// drives: 1 = volumes and drives, 2 = only drives.
+int fm_doslist_leads_somewhere(const char *name, int drives) {
+	char nm[FM_MAX_NAME];
+	int guard = 0, found = 0;
+	BPTR p;
+	if (!DOSBase)
+		return 0;
+	Forbid();
+	if (fm_doslist_find())
+		for (p = (BPTR)(head_addr >> 2); p && !found
+		     && guard++ < DOSLIST_MAX_NODES;) {
+			struct DosList *v = (struct DosList *)addr_of(p);
+			if ((drives < 2 && v->dol_Type == FM_DOSL_VOLUME && v->dol_Task)
+			    || (drives && v->dol_Type == FM_DOSL_DEVICE))
+				found = copy_bstr(v->dol_Name, nm, FM_MAX_NAME) > 0
+					&& same_ci(nm, name);
+			p = v->dol_Next;
+		}
+	Permit();
+	return found;
+}
 
 // ---- drive kinds (change drive-icons) ----------------------------------------
 // A device node's dn_Startup is usually a FileSysStartupMsg (device driver,
@@ -656,8 +789,10 @@ int fm_doslist_handler_disk(struct MsgPort *handler) {
 
 int fm_doslist_empty_drives(char dev[][FM_DEV_NAME], UBYTE state[], int max) {
 	static struct MsgPort *port[16];
+	struct DosList *holds[16]; // the volume listed for the drive
+	UBYTE many[16];            // more than one is
 	BPTR p;
-	int n = 0, guard = 0, i;
+	int n = 0, guard = 0, i, k;
 
 	if (!DOSBase || max <= 0)
 		return 0;
@@ -675,22 +810,34 @@ int fm_doslist_empty_drives(char dev[][FM_DEV_NAME], UBYTE state[], int max) {
 				// Not when a mounted volume is served by it.
 				BPTR q = (BPTR)(head_addr >> 2);
 				int g = 0, used = 0;
-				while (q && g++ < DOSLIST_MAX_NODES && !used) {
+				holds[n] = 0;
+				while (q && g++ < DOSLIST_MAX_NODES) {
 					struct DosList *v = (struct DosList *)addr_of(q);
-					used = v->dol_Type == FM_DOSL_VOLUME
-					       && v->dol_Task == d->dol_Task;
+					if (v->dol_Type == FM_DOSL_VOLUME
+					    && v->dol_Task == d->dol_Task) {
+						used++;
+						holds[n] = v;
+					}
 					q = v->dol_Next;
 				}
-				if (!used)
-					port[n++] = d->dol_Task;
+				many[n] = used > 1;
+				port[n++] = d->dol_Task;
 			}
 			p = d->dol_Next;
 		}
 	}
 	Permit();
-	for (i = 0; i < n; i++)
-		state[i] = state_of(disk_type(port[i]));
-	return n;
+	for (i = k = 0; i < n; i++) {
+		if (many[i] && disk_type(port[i]) != ID_NO_DISK_PRESENT)
+			continue; // one of them is in it
+		if (holds[i] && (fm_doslist_drive_kind(dev[i]) != FM_DRIVE_FLOPPY
+				 || !volume_gone(port[i], holds[i])))
+			continue; // its volume is really there
+		if (k != i)
+			memcpy(dev[k], dev[i], FM_DEV_NAME);
+		state[k++] = state_of(disk_type(port[i]));
+	}
+	return k;
 }
 
 #ifdef FM_REPORT

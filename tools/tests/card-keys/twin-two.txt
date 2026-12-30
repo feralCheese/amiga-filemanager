@@ -1,0 +1,61 @@
+w 280
+m 300 32
+c
+w 10
+s
+k A-l
+n 40 bs
+t DF2:d
+k ret
+w 70
+m 631 502
+d
+m 631 400
+m 631 300
+u
+w 30
+s
+m 400 450
+c
+w 10
+k A-l
+n 40 bs
+t DF1:
+k ret
+w 70
+s
+m 300 32
+c
+w 10
+k A-a
+m 271 108
+d
+m 350 250
+m 450 400
+s
+u
+w 120
+s
+k A-l
+n 40 bs
+t DF1:o
+k ret
+w 70
+k A-a
+k A-c
+w 40
+s
+k A-q
+w 50
+m 300 32
+c
+w 10
+k A-l
+n 40 bs
+t DF2:
+k ret
+w 70
+k A-v
+w 90
+s
+k A-q
