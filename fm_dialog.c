@@ -876,12 +876,109 @@ int fm_ask_diskcopy(struct Window *parent, const char *const names[], int n,
 
 // ---- properties card ---------------------------------------------------------------
 
-#define CARD_COLS 46   // window width in characters
+#define CARD_COLS FM_CARD_COLS // window width in characters
 #define CARD_LABEL 14  // label column
 static struct Window *card, *card_parent;
 static struct button card_ok;
 static WORD card_x, card_y;
-static int card_closed;
+static int card_closed; // 1 = with Esc or the close gadget, 2 = with OK
+// The text field, if the card has one (fm_card_edit).
+static char *edit_buf;
+static int edit_line, edit_max;
+static UBYTE edit_text[FM_CARD_EDIT_MAX];
+static struct Gadget edit_g;
+static struct StringInfo edit_si;
+static UBYTE edit_wait; // C was pressed: ticks until late keys no longer count
+static UBYTE edit_at;   // where a late key goes: the text's end when the field
+                        // was activated (what it got since came later)
+
+void fm_card_edit(int i, char *buf, int max) {
+	edit_line = i;
+	edit_buf = buf;
+	edit_max = max < FM_CARD_EDIT_MAX ? max : FM_CARD_EDIT_MAX;
+}
+
+// The field's gadget, for the card about to open.
+static void make_edit(void) {
+	static UBYTE undo[FM_CARD_EDIT_MAX], work[FM_CARD_EDIT_MAX];
+	static struct StringExtend sx;
+	static struct Hook hook;
+	static struct Border border;
+	static WORD xy[10];
+	WORD w = (WORD)(CARD_COLS * fw);
+	int i;
+
+	for (i = 0; i < edit_max - 1 && edit_buf[i]; i++)
+		edit_text[i] = (UBYTE)edit_buf[i];
+	edit_text[i] = 0;
+	memset(&edit_si, 0, sizeof(edit_si));
+	edit_si.Buffer = edit_text;
+	edit_si.UndoBuffer = undo;
+	edit_si.MaxChars = (WORD)edit_max;
+	edit_si.BufferPos = (WORD)i; // C starts at the end
+	edit_wait = 0;
+	xy[0] = xy[6] = xy[8] = -3;
+	xy[1] = xy[3] = xy[9] = -2;
+	xy[2] = xy[4] = (WORD)(w + 2);
+	xy[5] = xy[7] = rh;
+	memset(&border, 0, sizeof(border));
+	border.FrontPen = PEN_TEXT;
+	border.DrawMode = JAM1;
+	border.Count = 5;
+	border.XY = xy;
+	memset(&edit_g, 0, sizeof(edit_g));
+	edit_g.LeftEdge = card_x;
+	edit_g.TopEdge = (WORD)(card_y + edit_line * rh);
+	edit_g.Width = w;
+	edit_g.Height = (WORD)(rh - 1);
+	edit_g.Flags = GFLG_GADGHCOMP;
+	edit_g.Activation = GACT_RELVERIFY;
+	edit_g.GadgetType = GTYP_STRGADGET;
+	edit_g.GadgetRender = (APTR)&border;
+	edit_g.SpecialInfo = (APTR)&edit_si;
+	edit_g.GadgetID = ID_STR;
+	fm_string_esc(&edit_g, &edit_si, &sx, &hook, work);
+}
+
+// A key for the card itself, i.e. while the field is not active: C starts
+// the field. It becomes active only when the card reads its messages - late,
+// while a drawer is being counted from a floppy - so what was typed right
+// after C arrives here too, and is put into the field first. Returns 1 when
+// the field is to be activated.
+static int edit_key(UWORD c) {
+	int n = (int)strlen((const char *)edit_text);
+	if (!edit_wait) {
+		if (c != 'c' && c != 'C')
+			return 0;
+		edit_at = (UBYTE)n;
+	} else {
+		int i, d = 0;
+		// The field may be active by now. Intuition works on it from
+		// the input task, which Forbid() keeps out: change the text
+		// and its counters in one go.
+		Forbid();
+		n = (int)strlen((const char *)edit_text);
+		if (edit_at > n)
+			edit_at = (UBYTE)n;
+		if (c == 8 && edit_at) {
+			for (i = --edit_at; i < n; i++)
+				edit_text[i] = edit_text[i + 1];
+			d = -1;
+		} else if ((c & 0x7F) >= ' ' && c != 0x7F && n < edit_max - 1) {
+			for (i = n + 1; i > edit_at; i--)
+				edit_text[i] = edit_text[i - 1];
+			edit_text[edit_at++] = (UBYTE)c;
+			d = 1;
+		}
+		edit_si.NumChars = (WORD)(n + d);
+		edit_si.BufferPos = (WORD)(edit_si.BufferPos + d);
+		if (edit_si.BufferPos > n + d || edit_si.BufferPos < 0)
+			edit_si.BufferPos = (WORD)(n + d);
+		Permit();
+	}
+	edit_wait = 4;
+	return 1;
+}
 
 int fm_card_open(struct Window *parent, const char *title, int lines) {
 	struct NewWindow nw;
@@ -907,12 +1004,22 @@ int fm_card_open(struct Window *parent, const char *title, int lines) {
 		   | WFLG_ACTIVATE | WFLG_SMART_REFRESH | WFLG_NOCAREREFRESH
 		   | WFLG_RMBTRAP;
 	nw.FirstGadget = &card_ok.g;
+	if (edit_buf) {
+		make_edit();
+		card_ok.g.NextGadget = &edit_g;
+		// 1.3 types Esc into the field: fm_card_poll looks for it.
+		// Characters instead of raw keys: see edit_key.
+		nw.IDCMPFlags = (nw.IDCMPFlags & ~IDCMP_RAWKEY)
+				| IDCMP_INTUITICKS | IDCMP_VANILLAKEY;
+	}
 	nw.Title = (UBYTE *)title;
 	nw.Type = WBENCHSCREEN;
 	card = OpenWindow(&nw);
 	fm_sys_sample(); // task 7.3: chip with the dialog open
 	card_parent = parent;
 	card_closed = 0;
+	if (!card)
+		edit_buf = 0;
 	return card != 0;
 }
 
@@ -924,6 +1031,12 @@ void fm_card_line(int i, const char *label, const char *value) {
 	text_at(card->RPort, (WORD)(card_x + CARD_LABEL * fw),
 		(WORD)(card_y + i * rh), value, CARD_COLS - CARD_LABEL,
 		PEN_TEXT, PEN_BG);
+}
+
+void fm_card_text(int i, const char *text) {
+	if (card)
+		text_at(card->RPort, card_x, (WORD)(card_y + i * rh), text,
+			CARD_COLS, PEN_TEXT, PEN_BG);
 }
 
 void fm_card_bar(int i, ULONG part, ULONG whole) {
@@ -958,18 +1071,44 @@ void fm_card_bar(int i, ULONG part, ULONG whole) {
 
 int fm_card_poll(void) {
 	struct IntuiMessage *m;
+	int start = 0;
 	if (!card)
 		return 1;
 	while ((m = (struct IntuiMessage *)GetMsg(card->UserPort))) {
 		ULONG cls = m->Class;
 		UWORD code = m->Code;
+		struct Gadget *g = (struct Gadget *)m->IAddress;
+		int how = 0, i;
 		ReplyMsg((struct Message *)m);
-		if (cls == IDCMP_GADGETUP || cls == IDCMP_CLOSEWINDOW
-		    || (cls == IDCMP_RAWKEY
-			&& (code == RAW_ESC || code == RAW_RETURN)))
-			card_closed = 1;
+		if (cls == IDCMP_GADGETUP)
+			how = g->GadgetID == ID_STR && code == ESC_CODE ? 1 : 2;
+		else if (cls == IDCMP_CLOSEWINDOW
+			 || (cls == IDCMP_RAWKEY && code == RAW_ESC))
+			how = 1;
+		else if (cls == IDCMP_RAWKEY && code == RAW_RETURN)
+			how = 2;
+		else if (cls == IDCMP_VANILLAKEY && code == 13)
+			how = 2;
+		else if (cls == IDCMP_VANILLAKEY && code == ESC_CODE)
+			how = 1;
+		else if (cls == IDCMP_VANILLAKEY)
+			start |= edit_key(code);
+		else if (cls == IDCMP_INTUITICKS && edit_wait)
+			edit_wait--;
+		for (i = 0; edit_buf && edit_text[i]; i++)
+			if (edit_text[i] == ESC_CODE)
+				how = 1; // Esc typed into the field (KS1.3)
+		if (how && !card_closed)
+			card_closed = how;
 	}
-	return card_closed;
+	if (start && !card_closed) {
+		RefreshGList(&edit_g, card, 0, 1);
+		if (!(edit_g.Flags & GFLG_SELECTED)) { // not active yet
+			edit_at = (UBYTE)strlen((const char *)edit_text);
+			ActivateGadget(&edit_g, card, 0);
+		}
+	}
+	return card_closed != 0;
 }
 
 void fm_card_wait(void) {
@@ -983,6 +1122,17 @@ void fm_card_close(void) {
 	drain(card);
 	close_dialog(card, card_parent);
 	card = 0;
+	if (edit_buf && card_closed == 2) {
+		int i;
+		for (i = 0; i < edit_max - 1 && edit_text[i]; i++)
+			edit_buf[i] = (char)edit_text[i];
+		edit_buf[i] = 0;
+	}
+	edit_buf = 0; // the next card has none unless it asks
+}
+
+int fm_card_ok(void) {
+	return card_closed == 2;
 }
 
 // ---- drawer picker (Copy To / Move To) ------------------------------------------

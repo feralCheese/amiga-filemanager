@@ -2330,7 +2330,7 @@ static void volume_check(void) {
 	if (!r)
 		return;
 	if (keep_op_msg)
-		; // Disk Copy's result stays
+		; // Disk Copy's result stays, or a comment not saved
 	else if (removed[0])
 		(fm_bat(op_msg, sizeof(op_msg)), fm_bs("Disk removed: "),
 		 fm_bs(removed), fm_bs(":"));
@@ -3335,6 +3335,68 @@ static void props_volume(const char *path) {
 	fm_card_close();
 }
 
+// ---- the comment on a Properties card (change edit-file-comments) ----
+// Lines 11 on, below the ten of a file or drawer card: a field where the
+// provider can set comments, else text (inside archives).
+static char note[FM_MAX_COMMENT], note_was[FM_MAX_COMMENT];
+static UBYTE note_field;
+
+// Read path's comment, before the card opens. Returns the card's lines.
+static int note_begin(const char *path) {
+	const struct fm_provider_ops *p = fm_provider_for_path(path);
+	int i, n = 0;
+
+	note_field = 0;
+	if (!p || !p->get_comment || p->get_comment(path, note)) {
+		(fm_bat(note, sizeof(note)), fm_bs("-")); // unknown: not editable
+		return 13;
+	}
+	// Control characters can be neither shown nor typed, and an Esc in the
+	// field means "close" on 1.3.
+	for (i = 0; note[i]; i++)
+		if (((UBYTE)note[i] & 0x7F) >= ' ' && note[i] != 0x7F)
+			note[n++] = note[i];
+	note[n] = 0;
+	memcpy(note_was, note, sizeof(note));
+	if (p->set_comment) {
+		note_field = 1;
+		fm_card_edit(12, note, sizeof(note));
+	} else if (!n) {
+		(fm_bat(note, sizeof(note)), fm_bs("(none)"));
+	}
+	return !note_field && n > FM_CARD_COLS ? 14 : 13;
+}
+
+static void note_draw(void) {
+	fm_card_line(11, "Comment:", "");
+	if (note_field)
+		return; // the field shows it
+	fm_card_text(12, note);
+	if (strlen(note) > FM_CARD_COLS)
+		fm_card_text(13, note + FM_CARD_COLS);
+}
+
+// The card is closed: save the comment if it was changed and confirmed.
+static void note_end(const char *path) {
+	const struct fm_provider_ops *p = fm_provider_for_path(path);
+	int i = 0, err;
+
+	if (!note_field || !fm_card_ok())
+		return;
+	while (note[i] && note[i] == note_was[i])
+		i++;
+	if (note[i] == note_was[i])
+		return; // as it was: nothing is written
+	err = p->set_comment(path, note);
+	fm_bat(op_msg, sizeof(op_msg));
+	fm_bs(err ? "Comment not saved - " : note[0] ? "Comment saved"
+						     : "Comment removed");
+	if (err) {
+		fm_bs(fm_err_text(err));
+		keep_op_msg = 1; // also when "Disk removed" is the reason
+	}
+}
+
 static void props_file(const char *path, const struct fm_entry *e) {
 	static char tool[FM_MAX_PATH], line[80], loc[FM_MAX_PATH];
 	const struct fm_provider_ops *p = fm_provider_for_path(path);
@@ -3342,8 +3404,9 @@ static void props_file(const char *path, const struct fm_entry *e) {
 	int arch = fm_provider_browsable(path);
 	int icon = native ? fm_assoc_info(path, tool, sizeof(tool)) : FM_ASSOC_NONE;
 
-	if (!fm_card_open(win, "Properties", 10))
+	if (!fm_card_open(win, "Properties", note_begin(path)))
 		return;
+	note_draw();
 	fm_card_line(0, "Name:", (const char *)e->name);
 	file_type(path, e, native, icon, line, sizeof(line));
 	fm_card_line(1, "Type:", line);
@@ -3376,6 +3439,7 @@ static void props_file(const char *path, const struct fm_entry *e) {
 	busy(0); // the card waits for the user
 	fm_card_wait();
 	fm_card_close();
+	note_end(path);
 }
 
 // Drawer (one) or a selection of several items: totals counted live.
@@ -3391,8 +3455,10 @@ static void props_many(const char *path, const struct fm_entry *e, int multi) {
 	memset(&t, 0, sizeof(t));
 	if (!multi)
 		t.disk = e->disk_size; // the drawer's own header block
-	if (!fm_card_open(win, "Properties", 10))
+	if (!fm_card_open(win, "Properties", multi ? 10 : note_begin(path)))
 		return;
+	if (!multi)
+		note_draw();
 	if (multi) {
 		n = (fm_bat(line, sizeof(line)), fm_bn((LONG)state.selected));
 		fm_bs(" items");
@@ -3470,9 +3536,11 @@ static void props_many(const char *path, const struct fm_entry *e, int multi) {
 			fm_bs(" (some unread)");
 		fm_card_line(6, multi ? "Inside:" : "Contains:", line);
 		busy(0); // the card waits for the user
-	fm_card_wait();
+		fm_card_wait();
 	}
 	fm_card_close();
+	if (!multi)
+		note_end(path);
 }
 
 // 512 -> "512K", 7680 -> "7.5M", 131072 -> "128M", 0 -> "none".

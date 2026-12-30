@@ -123,12 +123,24 @@ int fm_ask_diskcopy(struct Window *parent, const char *const names[], int n,
 		    int *from, int *to, int *verify);
 
 // Properties card: a window of "label: value" lines with an OK button,
-// for information only. Lines can be redrawn while it is open (live
+// for information (and, with fm_card_edit, one text to change). Lines can be redrawn while it is open (live
 // counts); fm_card_poll() lets the caller keep working until the user
 // closes it with OK, the close gadget, Return or Esc. One card at a time.
 #define FM_CARD_MAX_LINES 14 // with topaz 9, 14 lines fit a 200-line screen
 int fm_card_open(struct Window *parent, const char *title, int lines);
 void fm_card_line(int i, const char *label, const char *value);
+// text across the whole width of line i (FM_CARD_COLS characters).
+void fm_card_text(int i, const char *text);
+#define FM_CARD_COLS 46
+// Before fm_card_open(): that card gets a text field across line i, holding
+// buf (max bytes with the NUL, at most FM_CARD_EDIT_MAX). It is not active
+// at first, so the card's keys work as ever; a click or C starts typing.
+// Return in it is OK, Esc closes the card (change edit-file-comments).
+#define FM_CARD_EDIT_MAX 80
+void fm_card_edit(int i, char *buf, int max);
+// After the card was closed: 1 = with OK or Return, and buf holds the field's
+// text; 0 = with Esc or the close gadget, buf is as it was.
+int fm_card_ok(void);
 // A bar over the value column of line i: part of whole filled.
 void fm_card_bar(int i, ULONG part, ULONG whole);
 int fm_card_poll(void);  // 1 = closed by the user (non-blocking)

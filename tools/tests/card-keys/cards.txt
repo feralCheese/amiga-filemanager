@@ -1,0 +1,46 @@
+w 30
+k A-s
+w 20
+s
+k ret
+w 15
+k A-s
+w 20
+k esc
+w 15
+k f10
+w 10
+n 3 down
+k right
+w 10
+k ret
+w 20
+s
+k esc
+w 15
+s
+k f10
+w 10
+n 3 down
+k right
+w 10
+k down
+k ret
+w 20
+s
+m 318 0
+k ret
+w 15
+s
+k A-l
+n 40 bs
+t CARD:
+k ret
+w 60
+k A-s
+w 30
+s
+k ret
+w 15
+s
+k A-q

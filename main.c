@@ -347,7 +347,9 @@ static int fm_main(void) {
 	fm_doslist_report_console();
 	fm_doslist_report_drives();
 #endif
-#if FM_SELFTEST >= 2
+#if FM_SELFTEST == 4
+	fm_selftest_keys_start(); // the UI, driven by a script (t-card.ps1)
+#elif FM_SELFTEST >= 2
 	// Only the date checks, then exit (tools/tests/t-dates.ps1).
 	fm_selftest_dates();
 	fm_pool_free();
@@ -378,6 +380,9 @@ static int fm_main(void) {
 	// Task 3.1: main window, menus and shortcut dispatch until Quit.
 	if (fm_ui_run() != 0)
 		fm_sys_say("filemanager: the main window could not be opened\n");
+#if FM_SELFTEST == 4
+	fm_selftest_keys_end();
+#endif
 
 	CloseLibrary((struct Library *)IntuitionBase);
 	fm_pool_report();

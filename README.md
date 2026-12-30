@@ -94,7 +94,8 @@ emulator.
 - **Search:** finds files in a drawer and, optionally, its subdrawers, with
   results shown as they are found.
 - **Properties:** cards for the computer (chipset, Kickstart, CPU, memory),
-  drives (capacity, used and free space), drawers and files.
+  drives (capacity, used and free space), drawers and files. The AmigaDOS
+  comment of a file or drawer is shown there and can be edited.
 
 ## Builds
 

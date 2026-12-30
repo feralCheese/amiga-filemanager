@@ -14,10 +14,10 @@ param([Parameter(ValueFromRemainingArguments)][string[]]$Names, [switch]$Time, [
 $ErrorActionPreference = 'Stop'
 $machines = [ordered]@{
 	a500  = '68000', 'A500-512K.uae'          # KS1.3, 512K
-	a1200 = '68000', 'A1200-KS32.uae'         # KS3.1
+	a1200 = '68000', 'A1200-KS32.uae'         # KS3.2 (in spite of the ROM file's name)
 	k13   = '68030', 'FM-A500-030.uae'        # KS1.3
 	k32   = '68030', 'FM-A500-K32-030HD.uae'  # KS3.2 and PC0:; its HDF is left out
-	a4000 = '68060', 'FM-A4000-060.uae'       # KS3.1
+	a4000 = '68060', 'FM-A4000-060.uae'       # KS3.2 (in spite of the ROM file's name)
 }
 if (-not $Names) { $Names = @($machines.Keys) }
 $ext  = "C:\Users\fergu\.vscode\extensions\bartmanabyss.amiga-debug-1.8.2\bin\win32"
@@ -55,8 +55,11 @@ if ($LASTEXITCODE) { throw 'no Ram-Handler' }
 
 $runs = foreach ($n in $Names) {
 	$cpu, $base = $machines[$n]
+	# exe2adf's add21k (-k): the stock A500 needs its 21K, but it can crash
+	# at boot (81000009), so the others go without.
+	$k21 = if ($n -eq 'a500') { '-k' } else { '' }
 	$adf = "$uae\fm-dates-$n.adf"; $cfg = "$uae\fm-dates-$n.uae"
-	$log = cmd /c "`"$ext\exe2adf.exe`" -i `"$root\out\dates-$cpu\FileManager`" -a `"$adf`" -l FILEMANAGER -k -d `"$stage`" 2>&1" | Out-String
+	$log = cmd /c "`"$ext\exe2adf.exe`" -i `"$root\out\dates-$cpu\FileManager`" -a `"$adf`" -l FILEMANAGER $k21 -d `"$stage`" 2>&1" | Out-String
 	if ($LASTEXITCODE -or $log -match '\[ERROR\]') { throw "exe2adf failed: $log" }
 	(Get-Content "$uae\$base") | Where-Object { $_ -notmatch '^(floppy1|hardfile2|uaehf0)=' } |
 		ForEach-Object { $_ -replace '^floppy0=.*', "floppy0=$adf" } | Set-Content -Encoding ascii $cfg
@@ -78,11 +81,12 @@ try {
 			}
 		}
 	}
+	foreach ($r in $runs) { if (-not $r.done) { & "$PSScriptRoot\shot-pid.ps1" $r.p.Id "$env:TEMP\fm-shots\dates_stuck_$($r.n).png" } }
 } finally { foreach ($r in $runs) { if (-not $r.p.HasExited) { Stop-Process -Id $r.p.Id -Force } } }
 $bad = 0
 foreach ($r in $runs) {
 	"== $($r.n) ($($machines[$r.n] -join ', '))"
-	if (-not $r.done) { 'NO RESULT within the time limit'; $bad++; continue }
+	if (-not $r.done) { "NO RESULT within the time limit: see dates_stuck_$($r.n).png"; $bad++; continue }
 	Get-Content $r.res
 	if ((Get-Content -Raw $r.res) -notmatch 'ALL PASS') { $bad++ }
 	if ($Time) { continue }

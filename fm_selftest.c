@@ -1400,3 +1400,209 @@ done:
 	}
 #endif
 }
+
+// ---- FM_SELFTEST=4: the user interface, driven by a script -----------------
+// The normal program, but a task feeds input.device with the keys and clicks
+// in DF0:keys.txt, so tests need neither the PC's keyboard nor the front
+// window (tools/tests/t-card.ps1). One command a line:
+//   t text      type it
+//   k [A-][S-]name   a key: ret esc bs del up down left right f10 space, or
+//               a character; A- with right Amiga, S- with Shift
+//   n count name     the key count times
+//   m x y       pointer to a place on the screen, y in half lines;  c   click there
+//   w tenths    wait;  s   hold still for a screenshot
+//   F           (first line) the system font is topaz 9, as Font prefs can
+//               set it on 2.0+: the tallest one the cards are made for
+// When the script is through and the program has quit, DF0:result.txt is
+// written.
+#if FM_SELFTEST == 4
+#include <devices/input.h>
+#include <devices/inputevent.h>
+#include <devices/timer.h>
+#include <exec/tasks.h>
+#include <graphics/gfxbase.h>
+#include <proto/graphics.h>
+
+static char keys_text[4000];
+static volatile int keys_done;
+static struct Task keys_task;
+static UBYTE keys_stack[4096] __attribute__((aligned(4)));
+static struct MsgPort keys_port;
+static struct IOStdReq keys_io;
+static struct timerequest keys_tr;
+
+static void keys_wait(ULONG tenths) {
+	keys_tr.tr_node.io_Command = TR_ADDREQUEST;
+	keys_tr.tr_time.tv_secs = tenths / 10;
+	keys_tr.tr_time.tv_micro = tenths % 10 * 100000;
+	DoIO((struct IORequest *)&keys_tr);
+}
+
+static void keys_event(UBYTE cls, UWORD code, UWORD qual, WORD x, WORD y) {
+	static struct InputEvent ie;
+	memset(&ie, 0, sizeof(ie));
+	ie.ie_Class = cls;
+	ie.ie_Code = code;
+	ie.ie_Qualifier = qual;
+	ie.ie_X = x;
+	ie.ie_Y = y;
+	keys_io.io_Command = IND_WRITEEVENT;
+	keys_io.io_Data = &ie;
+	keys_io.io_Length = sizeof(ie);
+	keys_io.io_Flags = 0;
+	DoIO((struct IORequest *)&keys_io);
+}
+
+static void keys_press(UWORD raw, UWORD qual) {
+	keys_event(IECLASS_RAWKEY, raw, qual, 0, 0);
+	keys_event(IECLASS_RAWKEY, (UWORD)(raw | IECODE_UP_PREFIX), qual, 0, 0);
+	keys_wait(1);
+}
+
+// Raw key of an ASCII character (US keymap); *shift for its upper half.
+static int keys_raw(char c, int *shift) {
+	static const char low[] = "`1234567890-=\\\001\001qwertyuiop[]\001\001\001\001"
+				  "asdfghjkl;'\001\001\001\001\001\001zxcvbnm,./";
+	static const char up[] = "~!@#$%^&*()_+|\001\001QWERTYUIOP{}\001\001\001\001"
+				 "ASDFGHJKL:\"\001\001\001\001\001\001ZXCVBNM<>?";
+	int i;
+	*shift = 0;
+	if (c == ' ')
+		return 0x40;
+	for (i = 0; low[i]; i++)
+		if (low[i] == c)
+			return i;
+	*shift = 1;
+	for (i = 0; up[i]; i++)
+		if (up[i] == c)
+			return i;
+	return 0x40;
+}
+
+static int keys_num(const char **p) {
+	int n = 0;
+	while (**p == ' ')
+		(*p)++;
+	while (**p >= '0' && **p <= '9')
+		n = n * 10 + *(*p)++ - '0';
+	while (**p == ' ')
+		(*p)++;
+	return n;
+}
+
+static void keys_named(const char *p, int count) {
+	static const struct { char name[6]; UBYTE raw; } named[] = {
+		{ "ret", 0x44 }, { "esc", 0x45 }, { "bs", 0x41 }, { "del", 0x46 },
+		{ "up", 0x4C }, { "down", 0x4D }, { "left", 0x4F },
+		{ "right", 0x4E }, { "f10", 0x59 }, { "space", 0x40 },
+	};
+	UWORD qual = 0;
+	int i, k, raw = -1, shift = 0;
+	for (; p[1] == '-' && p[2] > ' '; p += 2)
+		qual |= p[0] == 'A' ? IEQUALIFIER_RCOMMAND : IEQUALIFIER_LSHIFT;
+	for (i = 0; p[1] > ' ' && i < (int)(sizeof(named) / sizeof(named[0])); i++) {
+		for (k = 0; named[i].name[k] && named[i].name[k] == p[k]; k++)
+			;
+		if (!named[i].name[k] && p[k] <= ' ')
+			raw = named[i].raw;
+	}
+	if (raw < 0)
+		raw = keys_raw(*p, &shift);
+	if (shift)
+		qual |= IEQUALIFIER_LSHIFT;
+	while (count-- > 0)
+		keys_press((UWORD)raw, qual);
+}
+
+static void keys_run(void) {
+	const char *p = keys_text;
+	int n, sh;
+
+	keys_port.mp_Node.ln_Type = NT_MSGPORT;
+	keys_port.mp_SigBit = (UBYTE)AllocSignal(-1);
+	keys_port.mp_SigTask = FindTask(0);
+	keys_port.mp_MsgList.lh_Head = (struct Node *)&keys_port.mp_MsgList.lh_Tail;
+	keys_port.mp_MsgList.lh_TailPred = (struct Node *)&keys_port.mp_MsgList.lh_Head;
+	keys_io.io_Message.mn_ReplyPort = &keys_port;
+	keys_tr.tr_node.io_Message.mn_ReplyPort = &keys_port;
+	OpenDevice((CONST_STRPTR)"timer.device", UNIT_VBLANK,
+		   (struct IORequest *)&keys_tr, 0);
+	OpenDevice((CONST_STRPTR)"input.device", 0, (struct IORequest *)&keys_io, 0);
+	while (*p) {
+		char cmd = *p++;
+		if (*p == ' ')
+			p++;
+		switch (cmd) {
+		case 't':
+			for (; *p >= ' '; p++) {
+				n = keys_raw(*p, &sh);
+				keys_press((UWORD)n, sh ? IEQUALIFIER_LSHIFT : 0);
+			}
+			break;
+		case 'k': keys_named(p, 1); break;
+		case 'n': n = keys_num(&p); keys_named(p, n); break;
+		case 'm':
+			n = keys_num(&p);
+			keys_event(IECLASS_POINTERPOS, 0, 0, (WORD)n,
+				   (WORD)keys_num(&p));
+			keys_wait(2);
+			break;
+		case 'c':
+			keys_event(IECLASS_RAWMOUSE, IECODE_LBUTTON,
+				   IEQUALIFIER_RELATIVEMOUSE | IEQUALIFIER_LEFTBUTTON, 0, 0);
+			keys_wait(1);
+			keys_event(IECLASS_RAWMOUSE, IECODE_LBUTTON | IECODE_UP_PREFIX,
+				   IEQUALIFIER_RELATIVEMOUSE, 0, 0);
+			keys_wait(3);
+			break;
+		case 'w': keys_wait((ULONG)keys_num(&p)); break;
+		case 's': keys_wait(25); break;
+		}
+		while (*p && *p != '\n')
+			p++;
+		if (*p)
+			p++;
+	}
+	CloseDevice((struct IORequest *)&keys_io);
+	CloseDevice((struct IORequest *)&keys_tr);
+	Forbid();
+	keys_done = 1;
+	RemTask(0);
+}
+
+void fm_selftest_keys_start(void) {
+	BPTR fh = Open((CONST_STRPTR)"DF0:keys.txt", MODE_OLDFILE);
+	LONG n = fh ? Read(fh, keys_text, sizeof(keys_text) - 1) : 0;
+	if (fh)
+		Close(fh);
+	keys_text[n > 0 ? n : 0] = 0;
+	if (keys_text[0] == 'F') {
+		static struct TextAttr ta = { (STRPTR)"topaz.font", 9, 0, 1 };
+		extern struct GfxBase *GfxBase;
+		struct GfxBase *keep = GfxBase;
+		GfxBase = (struct GfxBase *)OpenLibrary(
+			(CONST_STRPTR)"graphics.library", 0);
+		GfxBase->DefaultFont = OpenFont(&ta);
+		GfxBase = keep;
+	}
+	keys_task.tc_Node.ln_Type = NT_TASK;
+	keys_task.tc_Node.ln_Pri = 1;
+	keys_task.tc_Node.ln_Name = (char *)"fm keys";
+	keys_task.tc_SPLower = keys_stack;
+	keys_task.tc_SPUpper = keys_task.tc_SPReg = keys_stack + sizeof(keys_stack);
+	keys_task.tc_MemEntry.lh_Head = (struct Node *)&keys_task.tc_MemEntry.lh_Tail;
+	keys_task.tc_MemEntry.lh_TailPred = (struct Node *)&keys_task.tc_MemEntry.lh_Head;
+	AddTask(&keys_task, (APTR)keys_run, 0);
+}
+
+void fm_selftest_keys_end(void) {
+	BPTR fh;
+	while (!keys_done)
+		Delay(5);
+	fh = Open((CONST_STRPTR)"DF0:result.txt", MODE_NEWFILE);
+	if (fh) {
+		Write(fh, (APTR)"END\n", 4);
+		Close(fh);
+	}
+}
+#endif

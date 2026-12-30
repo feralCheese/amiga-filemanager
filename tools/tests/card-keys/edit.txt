@@ -1,0 +1,95 @@
+w 30
+k A-l
+n 40 bs
+t CARD:a
+k ret
+w 60
+k A-a
+k A-s
+w 30
+k c
+t  2
+s
+k ret
+w 25
+s
+k A-l
+n 40 bs
+t CARD:b
+k ret
+w 60
+k A-a
+k A-s
+w 30
+k c
+t From disk 3
+k ret
+w 25
+k A-l
+n 40 bs
+t CARD:l
+k ret
+w 60
+k A-a
+k A-s
+w 30
+s
+k c
+s
+n 80 bs
+k ret
+w 25
+s
+k A-l
+n 40 bs
+t CARD:d
+k ret
+w 60
+k A-a
+k A-s
+w 30
+k c
+t  ok
+k ret
+w 25
+k A-l
+n 40 bs
+t CARD:g
+k ret
+w 60
+k A-a
+k A-s
+w 30
+k c
+t zz
+k esc
+w 15
+k A-l
+n 40 bs
+t CARD:i
+k ret
+w 60
+k A-a
+k A-s
+w 30
+k c
+t abcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijKLMNO
+s
+k ret
+w 25
+k A-l
+n 40 bs
+t CARD:e
+k ret
+w 60
+k A-a
+k A-s
+w 3
+k c
+t  typed while counting
+s
+w 30
+k ret
+w 25
+s
+k A-q

@@ -1,0 +1,119 @@
+w 30
+k A-l
+n 40 bs
+t CARD:h
+k ret
+w 60
+k A-a
+k A-s
+w 30
+k c
+t zz
+m 90 76
+c
+w 15
+s
+k A-s
+w 30
+k ret
+w 15
+k A-s
+w 30
+k esc
+w 15
+k A-l
+n 40 bs
+t CARD:j
+k ret
+w 60
+k A-a
+k A-s
+w 30
+m 440 366
+c
+t !
+s
+m 318 412
+c
+w 25
+s
+k A-l
+n 40 bs
+t CARD:f
+k ret
+w 60
+k A-a
+k A-s
+w 40
+s
+k c
+t archive note
+k ret
+w 25
+k A-y
+w 50
+s
+k A-l
+n 40 bs
+t CARD:f/X.lha/one
+k ret
+w 80
+k A-a
+k A-s
+w 50
+s
+k c
+t x
+k ret
+w 10
+k A-l
+n 40 bs
+t CARD:f/X.lha/two
+k ret
+w 80
+k A-a
+k A-s
+w 50
+s
+k esc
+w 10
+k A-l
+n 40 bs
+t CARD:z/X.zip/one
+k ret
+w 80
+k A-a
+k A-s
+w 50
+s
+k esc
+w 10
+k A-l
+n 40 bs
+t CARD:k
+k ret
+w 60
+k S-f10
+w 10
+k up
+s
+k ret
+w 40
+k c
+t tree note
+s
+k ret
+w 25
+s
+k A-l
+n 40 bs
+t CARD:
+k ret
+w 60
+k A-a
+k A-s
+w 100
+s
+k esc
+w 10
+k A-q

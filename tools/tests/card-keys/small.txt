@@ -1,0 +1,24 @@
+w 30
+k A-l
+n 40 bs
+t CARD:a
+k ret
+w 60
+k A-a
+k A-s
+w 30
+s
+k esc
+w 10
+k A-l
+n 40 bs
+t CARD:f/X.lha/one
+k ret
+w 80
+k A-a
+k A-s
+w 60
+s
+k esc
+w 10
+k A-q

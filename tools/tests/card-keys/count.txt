@@ -1,0 +1,67 @@
+w 30
+k A-l
+n 40 bs
+t CARD:e
+k ret
+w 60
+k A-a
+k A-s
+w 2
+k c
+t  the quick brown fox jumps over it
+w 40
+k ret
+w 25
+k A-l
+n 40 bs
+t CARD:m
+k ret
+w 60
+k A-a
+k A-s
+w 3
+k c
+t  the quick brown fox jumps over it
+w 40
+k ret
+w 25
+k A-l
+n 40 bs
+t CARD:n
+k ret
+w 60
+k A-a
+k A-s
+w 4
+k c
+t  the quick brown fox jumps over it
+w 40
+k ret
+w 25
+k A-l
+n 40 bs
+t CARD:o
+k ret
+w 60
+k A-a
+k A-s
+w 5
+k c
+t  the quick brown fox jumps over it
+w 40
+k ret
+w 25
+k A-l
+n 40 bs
+t CARD:p
+k ret
+w 60
+k A-a
+k A-s
+w 6
+k c
+t  the quick brown fox jumps over it
+w 40
+k ret
+w 25
+k A-q

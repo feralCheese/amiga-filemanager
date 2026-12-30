@@ -20,3 +20,7 @@ void fm_selftest_lz5(void);
 // Change keep-file-dates: dates set, copied, moved, packed and extracted, on
 // RAM: and DF0:, and what they cost in time. Writes to DF0:.
 void fm_selftest_dates(void);
+
+// FM_SELFTEST=4: feed the user interface from DF0:keys.txt.
+void fm_selftest_keys_start(void);
+void fm_selftest_keys_end(void);
