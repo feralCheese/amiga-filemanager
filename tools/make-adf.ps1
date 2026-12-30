@@ -35,8 +35,10 @@ $targets = @{
     '68030' = @{ sub = '030'; exe = 'FileManager';    floppies = @(@{ name = 'filemanager-030.adf'; dirs = @($data) }) }
     '68060' = @{ sub = '060'; exe = 'FileManager040'; floppies = @(@{ name = 'filemanager-060.adf'; dirs = @($data, $k3x) }) }
 }
+. "$PSScriptRoot\bootadf.ps1" # New-BootAdf
 $cpus = if ($Cpu -eq 'all') { @('68000', '68030', '68060') } else { @($Cpu) }
 
+Build-OnePlane
 Push-Location $root
 try {
     foreach ($c in $cpus) {
@@ -83,11 +85,7 @@ try {
             foreach ($d in $v.dirs) {
                 if (Test-Path $d) { Copy-Item -Recurse -Force "$d\*" $stage }
             }
-            $log = & "$ext\exe2adf.exe" -i "$root\$out\$($t.exe)" `
-                -a "$winuae\$($v.name)" `
-                -l "FILEMANAGER" -k -d $stage 2>&1 | Out-String
-            Write-Host $log
-            if ($LASTEXITCODE -ne 0 -or $log -match '\[ERROR\]') { throw "exe2adf ($($v.name)) failed" }
+            New-BootAdf "$root\$out\$($t.exe)" "$winuae\$($v.name)" $stage ($c -eq '68000')
             Write-Host "OK: $($v.name) updated ($c)"
         }
     }
@@ -116,10 +114,7 @@ try {
             foreach ($k in $extra.Keys) { Copy-Item $extra[$k] "$stage\$k" }
             $txt = (Get-Content -Raw "$root\tools\$readme") -replace "`r`n", "`n"
             [IO.File]::WriteAllText("$stage\README.txt", $txt, [Text.Encoding]::ASCII)
-            $log = & "$ext\exe2adf.exe" -i $boot -a "$winuae\$name" -l "FILEMANAGER" -k -d $stage 2>&1 | Out-String
-            Write-Host $log
-            # exe2adf reports a full disk as "[ERROR] no free space" but exits 0.
-            if ($LASTEXITCODE -ne 0 -or $log -match '\[ERROR\]') { throw "exe2adf ($name) failed - does everything fit?" }
+            New-BootAdf $boot "$winuae\$name" $stage ($what -like '68000*')
             Write-Host "OK: $name updated ($what)"
         }
         Make-Uat 'filemanager-uat.adf' "$root\out\FileManager" 'uat-readme.txt' @{} '68000 boot'

@@ -44,6 +44,8 @@ foreach ($b in $builds) {
 	if ($b.p.ExitCode) { throw "build failed ($($b.c)): obj\dates$mode-$($b.c)\make.err" }
 }
 
+. "$PSScriptRoot\..\bootadf.ps1"
+if (-not (Test-Path "$PSScriptRoot\..\oneplane\OnePlane")) { Build-OnePlane }
 $stage = "$root\obj\adf-dates"
 if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
 New-Item -ItemType Directory -Force "$stage\ZipTest", "$stage\LhaTest", "$stage\Notes", "$stage\l" | Out-Null
@@ -55,12 +57,10 @@ if ($LASTEXITCODE) { throw 'no Ram-Handler' }
 
 $runs = foreach ($n in $Names) {
 	$cpu, $base = $machines[$n]
-	# exe2adf's add21k (-k): the stock A500 needs its 21K, but it can crash
-	# at boot (81000009), so the others go without.
-	$k21 = if ($n -eq 'a500') { '-k' } else { '' }
 	$adf = "$uae\fm-dates-$n.adf"; $cfg = "$uae\fm-dates-$n.uae"
-	$log = cmd /c "`"$ext\exe2adf.exe`" -i `"$root\out\dates-$cpu\FileManager`" -a `"$adf`" -l FILEMANAGER $k21 -d `"$stage`" 2>&1" | Out-String
-	if ($LASTEXITCODE -or $log -match '\[ERROR\]') { throw "exe2adf failed: $log" }
+	$st = "$stage-$n"; if (Test-Path $st) { Remove-Item -Recurse -Force $st }
+	Copy-Item -Recurse $stage $st
+	New-BootAdf "$root\out\dates-$cpu\FileManager" $adf $st ($cpu -eq '68000')
 	(Get-Content "$uae\$base") | Where-Object { $_ -notmatch '^(floppy1|hardfile2|uaehf0)=' } |
 		ForEach-Object { $_ -replace '^floppy0=.*', "floppy0=$adf" } | Set-Content -Encoding ascii $cfg
 	$p = Start-Process 'C:\Program Files\WinUAE\winuae64.exe' -PassThru -ArgumentList $cfg

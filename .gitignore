@@ -19,3 +19,8 @@ __pycache__/
 
 # Rust build of the comment lister
 tools/tests/lha-host/delharc/target/
+
+# OnePlane is built from oneplane.s by tools/oneplane/build.ps1
+tools/oneplane/OnePlane
+tools/oneplane/*.elf
+tools/oneplane/*.o

@@ -7,16 +7,19 @@
 # card-disk.py; afterwards winuae\fm-card-<tag>-<machine>-data.adf (and
 # fm-card-<tag>-orig.adf) are left for "card-disk.py check".
 # Different frames of the window are kept as %TEMP%\fm-shots\<tag>_<machine>_NN.png.
+# -Report: the program prints its memory audit at the end (FM_REPORT).
 # -Protect write-protects DF1:; -Font9: the program sees topaz 9. -Src builds another source tree.
 param([Parameter(Mandatory)][string]$Keys, [string[]]$Machine = @('a500'), [string]$Tag = 'card',
-      [switch]$Ntsc, [switch]$Protect, [switch]$Font9, [switch]$NoBuild, [string]$Src, [int]$Timeout = 420)
+      [switch]$Ntsc, [switch]$Protect, [switch]$Font9, [switch]$Report, [switch]$NoBuild, [string]$Src, [int]$Timeout = 420)
 $ErrorActionPreference = 'Stop'
+$rep = if ($Report) { '-report' } else { '' }; $def = if ($Report) { ' -DFM_REPORT' } else { '' }
 $Machine = $Machine -split ','
 $machines = @{
 	a500  = '68000', 'A500-512K.uae'          # KS1.3, 512K
 	a500m = '68000', 'FM-A500-1M.uae'         # the same with 512K more
 	a1200 = '68000', 'A1200-KS32.uae'         # KS3.2
 	k13   = '68030', 'FM-A500-030.uae'        # KS1.3
+	k13m  = '68030', 'FM-A500-020-1M.uae'     # KS1.3, 1M in all
 	k32   = '68030', 'FM-A500-K32-030HD.uae'  # KS3.2; its HDF is left out
 	a4000 = '68060', 'FM-A4000-060.uae'       # KS3.2 (in spite of the ROM file's name)
 }
@@ -39,12 +42,8 @@ public class Win {
 }
 "@
 [Win]::SetProcessDPIAware() | Out-Null
-# exe2adf -k as on the shipped disks: its add21k frees 21K, which a 512K A500
-# needs. But it crashes at boot on an NTSC KS1.3 machine (81000009), and was
-# seen to do so once on FM-A500-030: not with -Ntsc.
-$k21 = if ($Ntsc) { '' } else { '-k' }
 function Exe2Adf([string]$exe, [string]$adf, [string]$label, [string]$dir) {
-	$log = cmd /c "`"$ext\exe2adf.exe`" -i `"$exe`" -a `"$adf`" -l $label $k21 -d `"$dir`" 2>&1" | Out-String
+	$log = cmd /c "`"$ext\exe2adf.exe`" -i `"$exe`" -a `"$adf`" -l $label -d `"$dir`" 2>&1" | Out-String
 	if ($LASTEXITCODE -or $log -match '\[ERROR\]') { throw "exe2adf failed: $log" }
 }
 # One frame of a machine's window, kept if it differs from the last one.
@@ -69,11 +68,13 @@ function Frame($r) {
 	$r.last = $sum
 }
 
+. "$PSScriptRoot\..\bootadf.ps1"
+if (-not (Test-Path "$PSScriptRoot\..\oneplane\OnePlane")) { Build-OnePlane }
 foreach ($c in ($Machine | ForEach-Object { $machines[$_][0] } | Select-Object -Unique)) {
 	if ($NoBuild) { break }
-	New-Item -ItemType Directory -Force "$root\obj\card-$c", "$root\out\card-$c" | Out-Null
+	New-Item -ItemType Directory -Force "$root\obj\card$rep-$c", "$root\out\card$rep-$c" | Out-Null
 	Push-Location $root
-	try { $log = cmd /c "gnumake -j 8 CPU=$c OBJDIR=obj/card-$c program=out/card-$c/FileManager DEFS=-DFM_SELFTEST=4 2>&1" } finally { Pop-Location }
+	try { $log = cmd /c "gnumake -j 8 CPU=$c OBJDIR=obj/card$rep-$c program=out/card$rep-$c/FileManager ""DEFS=-DFM_SELFTEST=4$def"" 2>&1" } finally { Pop-Location }
 	$log | Where-Object { $_ -match 'warning|error' }
 	if ($LASTEXITCODE) { throw "build failed ($c)" }
 }
@@ -95,7 +96,8 @@ $runs = foreach ($m in $Machine) {
 	if (Test-Path "$b-data.adf") { Set-ItemProperty "$b-data.adf" IsReadOnly $false }
 	Copy-Item -Force $orig "$b-data.adf"
 	if ($Protect) { Set-ItemProperty "$b-data.adf" IsReadOnly $true }
-	Exe2Adf "$root\out\card-$cpu\FileManager" "$b.adf" 'FILEMANAGER' "$work\boot"
+	$stage = "$work\boot-$m"; Copy-Item -Recurse "$work\boot" $stage
+	New-BootAdf "$root\out\card$rep-$cpu\FileManager" "$b.adf" $stage ($cpu -eq '68000')
 	$cfg = (Get-Content "$uae\$base") | Where-Object { $_ -notmatch '^(floppy1|hardfile2|uaehf0|filesystem2|uaehf1|ntsc)=' } |
 		ForEach-Object { $_ -replace '^floppy0=.*', "floppy0=$b.adf" }
 	$cfg += "floppy1=$b-data.adf"

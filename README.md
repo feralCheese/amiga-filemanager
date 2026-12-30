@@ -122,7 +122,9 @@ You need:
 - Visual Studio Code with the
   [Amiga C/C++ Compile, Debug & Profile](https://marketplace.visualstudio.com/items?itemName=BartmanAbyss.amiga-debug)
   extension. It provides `m68k-amiga-elf-gcc`, GNU make, `elf2hunk` and
-  `exe2adf`. Its path is set at the top of `tools/make-adf.ps1`.
+  `exe2adf`. Its path is set at the top of `tools/make-adf.ps1`,
+  `tools/bootadf.ps1` and `tools/oneplane/build.ps1`.
+- Python 3, for the boot floppies.
 
 Then:
 

@@ -1,0 +1,39 @@
+w 30
+k A-l
+n 40 bs
+t CARD:
+k ret
+w 60
+k A-l
+n 40 bs
+t CARD:f/X.lha
+k ret
+w 80
+k S-f10
+w 10
+k esc
+w 5
+k bs
+w 40
+k A-l
+n 40 bs
+t CARD:
+k ret
+w 60
+k A-a
+k A-c
+w 20
+k A-l
+n 40 bs
+t CARD:a
+k ret
+w 60
+k A-a
+k A-s
+w 30
+s
+k esc
+w 10
+k A-q
+w 20
+s

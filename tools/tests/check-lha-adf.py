@@ -152,7 +152,7 @@ try:
             nm = data[off + 22:off + 22 + nl].decode("latin1").lower()
             skip = struct.unpack("<I", data[off + 7:off + 11])[0]
             if data[off + 2:off + 7] != b"-lhd-" and nl:
-                src = lookup(("C/" + nm) if nm in ("cls", "add21k") else nm)
+                src = lookup(("C/" + nm) if nm in ("oneplane",) else nm)
                 adf_prot = lng(blk(src), 320) & 0xFF if src else -1
                 prot_ok &= data[off + 19] == adf_prot
                 seen += 1

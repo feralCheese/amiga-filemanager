@@ -1,0 +1,37 @@
+w 30
+k A-l
+n 40 bs
+t CARD:e
+k ret
+w 80
+k A-a
+w 10
+k A-c
+s
+k A-l
+n 40 bs
+t RAM:
+k ret
+w 120
+s
+k A-v
+w 700
+s
+k A-l
+n 40 bs
+t RAM:box
+k ret
+w 40
+s
+k A-l
+n 40 bs
+t RAM:
+k ret
+w 30
+k A-a
+k A-s
+w 100
+s
+k esc
+w 10
+k A-q
