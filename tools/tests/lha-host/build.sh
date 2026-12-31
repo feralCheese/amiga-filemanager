@@ -12,11 +12,13 @@ rm -rf "$B"; mkdir -p "$B"
 cp -r "$HERE/stub/." "$B/"
 for f in fm_lha.c fm_lha.h fm_lz5.c fm_lz5.h fm_lh1.c fm_lh1.h fm_lh2.c fm_lh2.h fm_lzs.c fm_lzs.h \
          fm_lh5w.c fm_lh5w.h fm_crc.c fm_crc.h fm_provider.c fm_provider.h \
+         fm_arc.c fm_arc.h fm_zip.c fm_zip.h fm_inflate.c fm_inflate.h fm_deflate.c fm_deflate.h \
          fm_sys.h fm_str.h; do cp "$FM/$f" "$B/"; done
 cp "$HERE/host.c" "$B/"
 cd "$B"
 python -m ziglang cc -O1 -g -Wall -Wno-unused-function -I. -o "$HERE/lhahost.exe" \
-  host.c fm_lha.c fm_lz5.c fm_lh1.c fm_lh2.c fm_lzs.c fm_lh5w.c fm_crc.c fm_provider.c
+  host.c fm_lha.c fm_lz5.c fm_lh1.c fm_lh2.c fm_lzs.c fm_lh5w.c fm_crc.c fm_provider.c \
+  fm_arc.c fm_zip.c fm_inflate.c fm_deflate.c
 echo built "$HERE/lhahost.exe"
 # -lh2-/-lh3- reference: LHa for UNIX's dhuf.c/shuf.c/maketbl.c/maketree.c
 # (jca02266/lha, cloned into src-research/lha-unix) with lhaunix/ref.c.

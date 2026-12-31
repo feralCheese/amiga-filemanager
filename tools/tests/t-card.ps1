@@ -8,6 +8,7 @@
 # fm-card-<tag>-orig.adf) are left for "card-disk.py check".
 # Different frames of the window are kept as %TEMP%\fm-shots\<tag>_<machine>_NN.png.
 # -Disks A,B,-: other data disks (twin-disk.py) in DF1:, DF2:, ... ("-": empty).
+# J is the disk of arc-data.py, with archives to be changed.
 # In the script "x 1 B" puts disk B into DF1: and "x 1 -" takes the disk out.
 # Afterwards they are winuae\fm-card-<tag>-<machine>-d<letter>.adf.
 # -Two: a second File Manager is started too, and clipboard.device is there.
@@ -105,6 +106,7 @@ if ($Two) {
 & python "$PSScriptRoot\card-disk.py" stage "$work\data"
 if ($Long) { & python "$PSScriptRoot\long-data.py" make $work; if ($LASTEXITCODE) { throw 'long-data.py failed' } }
 if ($Disks) { & python "$PSScriptRoot\twin-disk.py" make $work; if ($LASTEXITCODE) { throw 'twin-disk.py failed' } }
+if ($Disks -match 'J') { & python "$PSScriptRoot\arc-data.py" make $work; if ($LASTEXITCODE) { throw 'arc-data.py failed' } }
 $orig = "$uae\fm-card-$Tag-orig.adf"
 Exe2Adf "$work\data\b\plain" "$work\orig.adf" 'CARD' "$work\data"
 & python "$PSScriptRoot\card-disk.py" mark "$work\orig.adf"
@@ -118,7 +120,7 @@ $runs = foreach ($m in $Machine) {
 	$stage = "$work\boot-$m"; Copy-Item -Recurse "$work\boot" $stage
 	if ($Disks -or $Long) { # "x 1 B" -> the machine's own copy of disk B
 		$t = [IO.File]::ReadAllText("$stage\keys.txt") -replace '(?m)^x (\d) -$', 'x floppy$1 ""'
-		$t = [regex]::Replace($t, '(?m)^x (\d) ([A-IK])$', { param($q) ("x floppy{0} `"{1}-d{2}.adf`"" -f $q.Groups[1].Value, ($b -replace '\\', '/'), $q.Groups[2].Value) })
+		$t = [regex]::Replace($t, '(?m)^x (\d) ([A-K])$', { param($q) ("x floppy{0} `"{1}-d{2}.adf`"" -f $q.Groups[1].Value, ($b -replace '\\', '/'), $q.Groups[2].Value) })
 		[IO.File]::WriteAllText("$stage\keys.txt", $t)
 	}
 	New-BootAdf "$root\out\card$rep-$cpu\FileManager" "$b.adf" $stage ($cpu -eq '68000')
@@ -132,6 +134,7 @@ $runs = foreach ($m in $Machine) {
 		Copy-Item -Force $orig "$b-dK.adf"
 		$cfg = @($cfg | Where-Object { $_ -notmatch '^(floppy[123]type|nr_floppies|boot_rom_uae|uaeboard)=' }) + 'boot_rom_uae=full', 'floppy_speed=100'
 		foreach ($l in 'ABCDEF'.ToCharArray()) { Copy-Item -Force "$work\d$l.adf" "$b-d$l.adf" }
+		if ($Disks -match 'J') { foreach ($l in 'G', 'J') { Copy-Item -Force "$work\d$l.adf" "$b-d$l.adf" } }
 		$i = 0
 		foreach ($d in ($Disks -split ',')) { $i++; $cfg += "floppy${i}type=0", "floppy$i=$(if ($d -ne '-') { "$b-d$d.adf" })" }
 		$cfg += "nr_floppies=$($i + 1)"

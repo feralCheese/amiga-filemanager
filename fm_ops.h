@@ -25,8 +25,9 @@ struct fm_progress {
 	void *user;
 	// A name clash (change replace-existing): the file at dst (old) is
 	// in the way of src. Return FM_CLASH_REPLACE, _SKIP or _CANCEL. Only
-	// asked for a file meeting a file on a volume (not in an archive)
-	// whose d bit allows it to go; a drawer meeting a drawer is merged.
+	// asked for a file meeting a file whose d bit allows it to go (and,
+	// in an archive, that this command has not put there); a drawer
+	// meeting a drawer is merged.
 	// NULL: a clash fails the item with FM_ERR_EXISTS (no merging).
 	int (*clash)(struct fm_progress *p, const char *dst,
 		     const struct fm_entry *src, const struct fm_entry *old);
@@ -34,6 +35,11 @@ struct fm_progress {
 	int skip_err;      // why the last one was (FM_ERR_EXISTS, _PROT)
 	ULONG comments_lost; // comments the destination would not take
 	ULONG shortened;   // names too long for the destination
+	// Changes to an archive that is written anew (change changing-
+	// archives) take effect in fm_op_flush(), all or none.
+	UBYTE held;        // there are some since fm_ops set this
+	ULONG undone;      // moved items that are still in their old place
+	ULONG bytes_sum;   // from the caller: bytes in all, 0 = unknown
 };
 
 #define FM_CLASH_REPLACE 1
@@ -61,7 +67,8 @@ int fm_ops_init(void);
 int fm_op_copy(const char *src, const char *dst, struct fm_progress *pr);
 
 // Move: rename when source and destination share a volume, otherwise copy
-// then delete the source. A source whose d bit is clear is refused up
+// then delete the source (into or out of an archive: in fm_op_flush()).
+// A source whose d bit is clear is refused up
 // front (FM_ERR_PROT) so nothing is copied. Clashes as for fm_op_copy;
 // merging moves the drawer's entries one by one, and what was skipped
 // stays at the source (so does its drawer).
@@ -89,9 +96,20 @@ int fm_tally_step(struct fm_tally *t);
 // Close what is still open (finished or not).
 void fm_tally_end(void);
 
-// Finish writes into the location dest_dir after a batch of copies (also
-// after an error or cancel): archive providers complete the archive here.
-int fm_op_flush(const char *dest_dir);
+// The end of a command: after all copies, moves, deletes and renames, also
+// after an error or cancel (err). An archive that was changed is completed
+// here, and what was moved into or out of one is deleted from its old place.
+// Returns err or what went wrong here. pr->held: since fm_ops set it, nothing
+// has happened after all; pr->undone: so many moved objects are still in
+// their old place as well. pr may be NULL.
+int fm_op_flush(int err, struct fm_progress *pr);
+// 1 if fm_op_flush() will have to change an archive, 2 if one is written anew.
+// (Call it in any case: it also closes an archive that was only looked at.)
+int fm_op_archives(void);
+// 1 if both paths are inside the same archive.
+int fm_op_same_archive(const char *a, const char *b);
+// 1 if path is inside an archive.
+int fm_op_in_archive(const char *path);
 
 // Integrity test: read every file under the location path (an archive's
 // contents, "X.zip/") to its end, so the provider's checks (ZIP: CRC-32

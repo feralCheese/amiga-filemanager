@@ -7,6 +7,7 @@
 #include "fm_str.h"
 #include "fm_ops.h"
 #include "fm_sys.h"
+#include "fm_arc.h"
 
 static UBYTE *copy_buf;              // FM_OPS_BUFSIZE, from FM_POOL_SCRATCH
 static char src_buf[FM_MAX_PATH];    // current source path during a walk
@@ -108,6 +109,27 @@ int fm_path_same(const char *a, const char *b) {
 	return *a == 0 && *b == 0;
 }
 
+// "needs 512K free on Work:"
+static const char *room_text(void) {
+	static char t[60];
+	char n[8];
+	ULONG v = fm_arc_need_kb;
+	int l = fm_append(t, 0, sizeof(t), "needs "), i = 7;
+	n[i] = 0;
+	do
+		n[--i] = (char)('0' + v % 10);
+	while ((v /= 10) != 0 && i > 0);
+	l = fm_append(t, l, sizeof(t), n + i);
+	l = fm_append(t, l, sizeof(t), "K free on ");
+	for (i = 0; fm_arc.arch[i] && l < (int)sizeof(t) - 1; i++) {
+		t[l++] = fm_arc.arch[i];
+		if (fm_arc.arch[i] == ':')
+			break;
+	}
+	t[l] = 0;
+	return t;
+}
+
 const char *fm_err_text(int err) {
 	switch (err) {
 	case 0:                 return "ok";
@@ -115,6 +137,7 @@ const char *fm_err_text(int err) {
 	case FM_ERR_DISK:       return "another disk is in its place";
 	case FM_ERR_EXISTS:     return "already exists";
 	case FM_ERR_PROT:       return "protected";
+	case FM_ERR_WPROT:      return "disk is write-protected";
 	case FM_ERR_NOMEM:      return "not enough memory";
 	case FM_ERR_NOTSUP:     return "not supported";
 	case FM_ERR_BADARCHIVE: return "damaged archive";
@@ -124,6 +147,7 @@ const char *fm_err_text(int err) {
 	case FM_ERR_NOTEMPTY:   return "not empty";
 	case FM_ERR_FULL:       return "disk full";
 	case FM_ERR_INUSE:      return "in use";
+	case FM_ERR_ROOM:       return room_text();
 	default:                return "I/O error";
 	}
 }
@@ -138,10 +162,87 @@ void fm_prot_string(ULONG prot, char *out) {
 
 // ---- name clashes (change replace-existing) -------------------------------------
 
+// Paths a command has to remember: what was skipped in a move by copying,
+// and what such a move has copied (see fm_op_flush).
+struct noted {
+	struct noted *next;
+	UWORD size;
+	char path[2];
+};
+static struct noted *skips, *moved;
+static int by_copy;    // a move by copying is going on
+static int room_asked; // the archive moved from can be changed
+
+static int note(struct noted **list, const char *path) {
+	int l = (int)strlen(path);
+	struct noted *k = fm_mem_alloc(sizeof(*k) + (ULONG)l);
+	if (!k)
+		return FM_ERR_NOMEM;
+	k->size = (UWORD)(sizeof(*k) + (unsigned long)l);
+	memcpy(k->path, path, (unsigned long)l + 1);
+	k->next = *list;
+	*list = k;
+	return 0;
+}
+
+static void forget(struct noted **list) {
+	while (*list) {
+		struct noted *k = *list;
+		*list = k->next;
+		fm_mem_free(k, k->size);
+	}
+}
+
+static int is_arc(const struct fm_provider_ops *p) {
+	return p && p->unlink_tree;
+}
+
+// Length of the archive's own path in path, 0 if path is in none.
+static int arc_part(const char *path) {
+	int i;
+	if (!is_arc(prov(path)))
+		return 0;
+	for (i = 0; path[i]; i++) {
+		int a;
+		if (path[i] != '/')
+			continue;
+		memcpy(tmp_buf, path, (unsigned long)i + 1);
+		tmp_buf[i + 1] = 0;
+		a = is_arc(prov(tmp_buf));
+		if (a)
+			return i;
+	}
+	return 0;
+}
+
+int fm_op_in_archive(const char *path) {
+	return is_arc(prov(path));
+}
+
+int fm_op_same_archive(const char *a, const char *b) {
+	int n = arc_part(a), i;
+	if (!n || arc_part(b) != n)
+		return 0;
+	for (i = 0; i < n; i++)
+		if (lower(a[i]) != lower(b[i]))
+			return 0;
+	return 1;
+}
+
+static void hold(struct fm_progress *pr) {
+	if (pr)
+		pr->held = 1;
+}
+
 static int skip(struct fm_progress *pr, int why) {
 	if (pr) {
 		pr->skipped++;
 		pr->skip_err = why;
+	}
+	if (by_copy) { // it must not be deleted with the rest
+		int err = note(&skips, src_buf);
+		if (err)
+			return fail_at(src_buf, err);
 	}
 	return FM_SKIPPED;
 }
@@ -155,8 +256,8 @@ static int clash(struct fm_progress *pr, const struct fm_entry *se,
 	int a;
 	if (!pr || !pr->clash || fm_path_same(src_buf, dst_buf))
 		return fail_at(dst_buf, FM_ERR_EXISTS);
-	if (se->is_dir || old->is_dir || !(pd->attributes & FM_ATTR_NATIVE))
-		return skip(pr, FM_ERR_EXISTS); // file vs drawer; in an archive
+	if (se->is_dir || old->is_dir || (pd->added && pd->added(dst_buf)))
+		return skip(pr, FM_ERR_EXISTS); // (this command's own)
 	if (!(old->prot & FM_PROT_DELETE))
 		return skip(pr, FM_ERR_PROT);   // the old one may not go
 	a = pr->clash(pr, dst_buf, se, old);
@@ -351,18 +452,25 @@ static int push_dest(const char *name, struct fm_progress *pr) {
 
 // ---- copy -----------------------------------------------------------------
 
-static int copy_data(const struct fm_entry *se, struct fm_progress *pr);
+static int copy_data(const struct fm_entry *se, struct fm_progress *pr,
+		     ULONG mode);
 
 // Replace the file dst_buf with a copy of src_buf: the copy goes to a
-// temporary name, then the old file is deleted and the copy renamed.
+// temporary name, then the old file is deleted and the copy renamed. An
+// archive does the like itself.
 static int replace_file(const struct fm_entry *se, struct fm_progress *pr) {
 	const struct fm_provider_ops *pd = prov(dst_buf);
-	int err = temp_name(pd);
+	int err;
+	if (is_arc(pd)) {
+		hold(pr);
+		return copy_data(se, pr, FM_OPEN_REPLACE);
+	}
+	err = temp_name(pd);
 	if (err)
 		return fail_at(dst_buf, err);
 	copy_str(rep_buf, dst_buf);
 	copy_str(dst_buf, tmp_buf);
-	err = copy_data(se, pr); // (removes a partial copy itself)
+	err = copy_data(se, pr, FM_OPEN_WRITE); // (removes a partial copy)
 	copy_str(dst_buf, rep_buf);
 	if (err)
 		return err;
@@ -383,7 +491,7 @@ static int copy_file(const struct fm_entry *se, struct fm_progress *pr) {
 		err = clash(pr, se, &de);
 		return err ? err : replace_file(se, pr);
 	}
-	return copy_data(se, pr);
+	return copy_data(se, pr, FM_OPEN_WRITE);
 }
 
 // Give the new object dst_buf the date of its original. Last of all: for a
@@ -422,10 +530,11 @@ static void keep_comment(const struct fm_provider_ops *pd,
 
 // Copy the file's data src_buf -> dst_buf (a new name). On any failure or
 // cancel the partial destination is removed.
-static int copy_data(const struct fm_entry *se, struct fm_progress *pr) {
+static int copy_data(const struct fm_entry *se, struct fm_progress *pr,
+		     ULONG mode) {
 	const struct fm_provider_ops *ps = prov(src_buf), *pd = prov(dst_buf);
 	struct fm_file *in, *out;
-	int err = 0;
+	int err = 0, end;
 
 	if (pr) {
 		pr->item = src_buf;
@@ -438,7 +547,7 @@ static int copy_data(const struct fm_entry *se, struct fm_progress *pr) {
 	if (!in)
 		return fail_at(src_buf, ps->error());
 	take_comment(ps, pd);
-	out = pd->open(dst_buf, FM_OPEN_WRITE);
+	out = pd->open(dst_buf, mode);
 	if (!out) {
 		err = pd->error();
 		ps->close(in);
@@ -467,9 +576,14 @@ static int copy_data(const struct fm_entry *se, struct fm_progress *pr) {
 		}
 	}
 	ps->close(in);
-	pd->close(out);
+	end = pd->close(out);
+	if (!err && end < 0)
+		err = fail_at(dst_buf, end);
 	if (err) {
-		pd->unlink(dst_buf, 1); // partial file cleanup
+		// Partial file cleanup. (An archive's entry that could not be
+		// completed is gone; the one it was to replace is there.)
+		if (!is_arc(pd) || end >= 0)
+			pd->unlink(dst_buf, 1);
 		if (pr)
 			pr->bytes_all -= pr->bytes_done; // it no longer exists
 		return err;
@@ -563,7 +677,8 @@ int fm_op_copy(const char *src, const char *dst, struct fm_progress *pr) {
 		return fail_at(src, FM_ERR_LONG);
 	if (!prov(src_buf) || !prov(dst_buf))
 		return fail_at(src, FM_ERR_NOTSUP);
-	if (path_within(dst_buf, src_buf)) // copying a directory into itself
+	if (path_within(dst_buf, src_buf) // copying a directory into itself
+	    || fm_op_same_archive(src_buf, dst_buf))
 		return fail_at(dst, FM_ERR_NOTSUP);
 	if (pr && !pr->op)
 		pr->op = "Copy";
@@ -575,6 +690,30 @@ int fm_op_copy(const char *src, const char *dst, struct fm_progress *pr) {
 // Delete the file or tree at src_buf. A directory is emptied by reopening
 // it and deleting its first entry until none is left: deleting while an
 // ExNext() walk is in progress is not safe on AmigaDOS.
+// An archive is being written anew: its name, and how far that has got.
+static int flush_step(void *ctx, ULONG n, ULONG total) {
+	struct fm_progress *pr = (struct fm_progress *)ctx;
+	if (!pr)
+		return 0;
+	pr->item = fm_arc.arch;
+	pr->bytes_done = n;
+	pr->bytes_total = total > n ? total : n;
+	return notify(pr);
+}
+
+// Complete the archive that is being changed, or drop the changes (err).
+static int end_archive(int err, struct fm_progress *pr) {
+	const struct fm_provider_ops *p;
+	if (!fm_arc.mode)
+		return 0;
+	copy_str(tmp_buf, fm_arc.arch);
+	copy_str(tmp_buf + strlen(tmp_buf), "/"); // (what is in it is longer)
+	p = prov(tmp_buf);
+	if (!err && fm_arc.mode == FM_ARC_REWRITE)
+		flush_step(pr, 0, 1); // (its name, before the first bytes)
+	return p && p->flush ? p->flush(tmp_buf, err, flush_step, pr) : 0;
+}
+
 static int delete_tree(int force, struct fm_progress *pr) {
 	const struct fm_provider_ops *p = prov(src_buf);
 	static struct fm_entry e; // (as in copy_tree)
@@ -591,6 +730,18 @@ static int delete_tree(int force, struct fm_progress *pr) {
 	}
 	if (notify(pr))
 		return fail_at(src_buf, FM_ERR_CANCEL);
+	if (is_arc(p)) { // with everything in it
+		if (fm_arc.mode && !path_within(src_buf, fm_arc.arch)
+		    && (err = end_archive(0, pr)) != 0) // another one before
+			return fail_at(src_buf, err);
+		hold(pr);
+		err = p->unlink_tree(src_buf, force);
+		if (err)
+			return fail_at(src_buf, err);
+		if (pr && !pr->no_items)
+			pr->items_done++;
+		return 0;
+	}
 	if (e.is_dir) {
 		for (;;) {
 			struct fm_file *d = p->opendir(src_buf);
@@ -708,9 +859,10 @@ void fm_tally_end(void) {
 
 // ---- flush / test ---------------------------------------------------------------
 
-int fm_op_flush(const char *dest_dir) {
-	const struct fm_provider_ops *p = prov(dest_dir);
-	return p && p->flush ? p->flush(dest_dir) : 0;
+int fm_op_archives(void) {
+	return fm_arc.mode == FM_ARC_REWRITE ? 2
+	       : fm_arc.mode > FM_ARC_KEEP
+		 || (moved && is_arc(prov(moved->path)));
 }
 
 static ULONG test_files;
@@ -817,32 +969,39 @@ static int move_tree(struct fm_progress *pr);
 // that stayed: moving entries out during one ExNext() walk is not safe.
 static int move_merge(struct fm_progress *pr) {
 	const struct fm_provider_ops *ps = prov(src_buf);
+	struct fm_file *d = 0;
 	ULONG kept = 0, k;
-	int err;
+	int err = 0;
 
 	for (;;) {
-		struct fm_file *d = ps->opendir(src_buf);
+		// An archive's listing stays what it was: once is enough.
+		int again = !d || !is_arc(ps);
+		if (again)
+			d = ps->opendir(src_buf);
 		static struct fm_entry c, x; // (as in copy_tree)
 		LONG r;
 		int sl, dl;
 		if (!d)
 			return fail_at(src_buf, ps->error());
 		r = ps->readdir(d, &c);
-		for (k = 0; r > 0 && k < kept; k++)
+		for (k = 0; again && r > 0 && k < kept; k++)
 			r = ps->readdir(d, &c);
-		ps->closedir(d);
+		if (r <= 0 || !is_arc(ps))
+			ps->closedir(d);
 		if (r < 0)
 			return fail_at(src_buf, (int)r);
 		if (r == 0)
 			break;
 		sl = push(src_buf, (const char *)c.name);
-		if (sl < 0)
-			return fail_at(src_buf, sl);
+		if (sl < 0) {
+			err = fail_at(src_buf, sl);
+			break;
+		}
 		dl = push_dest((const char *)c.name, pr);
 		if (dl < 0) {
-			fail_at(src_buf, dl);
+			err = fail_at(src_buf, dl);
 			pop(src_buf, sl);
-			return dl;
+			break;
 		}
 		err = move_tree(pr);
 		if (err >= 0 && ps->stat(src_buf, &x) == 0)
@@ -850,7 +1009,13 @@ static int move_merge(struct fm_progress *pr) {
 		pop(src_buf, sl);
 		pop(dst_buf, dl);
 		if (err < 0)
-			return err;
+			break;
+		err = 0;
+	}
+	if (err) {
+		if (is_arc(ps))
+			ps->closedir(d);
+		return err;
 	}
 	if (!kept) { // all of it went: the drawer goes too
 		err = ps->unlink(src_buf, 0);
@@ -874,6 +1039,8 @@ static int move_tree(struct fm_progress *pr) {
 		return fail_at(src_buf, FM_ERR_PROT);
 	if (pd->stat(dst_buf, &de) != 0) { // a free name
 		if (ps == pd) {
+			if (is_arc(pd))
+				hold(pr);
 			err = ps->rename(src_buf, dst_buf);
 			if (err != FM_ERR_XDEV) {
 				if (!err && pr) {
@@ -894,6 +1061,18 @@ static int move_tree(struct fm_progress *pr) {
 	err = clash(pr, &se, &de);
 	if (err)
 		return err;
+	if (is_arc(pd)) { // (within one archive: nothing happens before flush)
+		hold(pr);
+		err = pd->unlink(dst_buf, 1);
+		if (!err)
+			err = pd->rename(src_buf, dst_buf);
+		if (!err && pr) {
+			pr->item = src_buf;
+			pr->items_done++;
+			notify(pr);
+		}
+		return err ? fail_at(src_buf, err) : 0;
+	}
 	if (ps == pd) { // the old one aside, the new one in, the old one out
 		err = temp_name(pd);
 		if (!err)
@@ -918,6 +1097,38 @@ static int move_tree(struct fm_progress *pr) {
 	return err ? err : remove_source(pr);
 }
 
+// Move src_buf to dst_buf with an archive on one side: copy all of it now,
+// and delete the source when the archive is complete.
+static int move_by_copy(struct fm_progress *pr) {
+	const struct fm_provider_ops *ps = prov(src_buf);
+	struct fm_entry se;
+	int err = ps->stat(src_buf, &se);
+
+	if (err)
+		return fail_at(src_buf, err);
+	if (!(se.prot & FM_PROT_DELETE))
+		return fail_at(src_buf, FM_ERR_PROT);
+	if (is_arc(ps) && !room_asked) {
+		// Can the entries be deleted from the archive afterwards? The
+		// copies may take room on the same disk.
+		int i;
+		for (i = 0; src_buf[i] != ':' && lower(src_buf[i]) == lower(dst_buf[i]);
+		     i++)
+			;
+		err = ps->can_change(src_buf, pr && src_buf[i] == dst_buf[i]
+						  ? pr->bytes_sum : 0);
+		if (err)
+			return fail_at(src_buf, err);
+		room_asked = 1;
+	}
+	by_copy = 1;
+	err = copy_tree(pr);
+	by_copy = 0;
+	if (!err && (err = note(&moved, src_buf)) != 0)
+		fail_at(src_buf, err);
+	return err;
+}
+
 int fm_op_move(const char *src, const char *dst, struct fm_progress *pr) {
 	failed_item[0] = 0;
 	if (set_path(src_buf, src) || set_path(dst_buf, dst))
@@ -928,7 +1139,100 @@ int fm_op_move(const char *src, const char *dst, struct fm_progress *pr) {
 		return fail_at(dst, FM_ERR_NOTSUP); // a drawer into itself
 	if (pr && !pr->op)
 		pr->op = "Move";
+	if ((is_arc(prov(src_buf)) || is_arc(prov(dst_buf)))
+	    && !fm_op_same_archive(src_buf, dst_buf))
+		return move_by_copy(pr);
 	return move_tree(pr);
+}
+
+// ---- the end of a command (change changing-archives) -------------------------------
+
+// Delete src_buf, which was moved by copying, except what was skipped in it.
+static int remove_moved(struct fm_progress *pr) {
+	const struct fm_provider_ops *p = prov(src_buf);
+	struct fm_file *d = 0;
+	const struct noted *k;
+	static struct fm_entry c; // (as in copy_tree)
+	ULONG kept = 0, i;
+	int err = 0, len;
+	LONG r;
+
+	for (k = skips; k && !path_within(k->path, src_buf); k = k->next)
+		;
+	if (!k)
+		return remove_source(pr);
+	for (k = skips; k; k = k->next)
+		if (fm_path_same(k->path, src_buf))
+			return 0;
+	while (!err) {
+		int again = !d || !is_arc(p); // (see move_merge)
+		if (again)
+			d = p->opendir(src_buf);
+		if (!d)
+			return fail_at(src_buf, p->error());
+		r = p->readdir(d, &c);
+		for (i = 0; again && r > 0 && i < kept; i++)
+			r = p->readdir(d, &c);
+		if (r <= 0 || !is_arc(p))
+			p->closedir(d);
+		if (r <= 0)
+			return r ? fail_at(src_buf, (int)r) : 0;
+		len = push(src_buf, (const char *)c.name);
+		if (len < 0) {
+			err = fail_at(src_buf, len);
+			break;
+		}
+		err = remove_moved(pr);
+		if (!err && !is_arc(p) && p->stat(src_buf, &c) == 0)
+			kept++;
+		pop(src_buf, len);
+	}
+	if (is_arc(p))
+		p->closedir(d);
+	return err;
+}
+
+int fm_op_flush(int err, struct fm_progress *pr) {
+	int r = end_archive(err, pr), e;
+	int lost = r && pr && pr->held;
+	ULONG n = 0;
+
+	while (!r && moved) { // all of these are in their new place now
+		struct noted *k = moved;
+		copy_str(src_buf, k->path);
+		if (fm_arc.mode && !path_within(src_buf, fm_arc.arch)) {
+			e = end_archive(0, pr);
+			n = 0;
+		} else {
+			e = 0;
+		}
+		if (!e)
+			e = remove_moved(pr);
+		n++;
+		if (e) {
+			if (pr)
+				pr->undone++;
+			if (!err)
+				err = e;
+			if (e == FM_ERR_CANCEL)
+				r = e;
+		}
+		moved = k->next;
+		fm_mem_free(k, k->size);
+	}
+	if (fm_arc.mode) {
+		e = end_archive(r, pr);
+		if (e && pr)
+			pr->undone += n;
+		if (e && !r)
+			r = e;
+	}
+	forget(&moved);
+	forget(&skips);
+	room_asked = 0;
+	if (pr)
+		pr->held = (UBYTE)lost;
+	return r ? r : err;
 }
 
 int fm_op_rename(const char *oldpath, const char *newpath) {

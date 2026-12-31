@@ -1159,7 +1159,7 @@ static void dt_pack(const char *root, const char *file) {
 	if (!r)
 		r = fm_op_copy("DF0:src", a, 0);
 	expect("pack", r == 0, r);
-	r = fm_op_flush(root);
+	r = fm_op_flush(r, 0);
 	expect("flush", r == 0, r);
 	{
 		ULONG n = 0;
@@ -1417,6 +1417,7 @@ done:
 //   a name      note the free memory, its largest block, and the least of
 //               both since the last "a" (in result.txt)
 //   l n   and  z     do the lines between them n times
+//   i tenths    wait until File Manager is idle, but no longer
 //   q tenths    wait until a question is on the screen, but no longer
 //   w tenths    wait;  s   hold still for a screenshot
 //   x option value   change WinUAE's configuration: floppy1 "FILE" inserts a
@@ -1671,6 +1672,16 @@ static void keys_run(void) {
 				FreeMem(b, b[1]);
 			}
 			break;
+		case 'i': { // idle for six tenths in a row
+			extern volatile int fm_selftest_idle;
+			int k = 0;
+			keys_wait(4); // (the key before this one has to arrive)
+			for (n = keys_num(&p); n > 0 && k < 6; n--) {
+				keys_wait(1);
+				k = fm_selftest_idle ? k + 1 : 0;
+			}
+			break;
+		}
 		case 'q': { // a requester sits in the corner of the screen
 			extern struct IntuitionBase *IntuitionBase;
 			for (n = keys_num(&p); n > 0; n--) {

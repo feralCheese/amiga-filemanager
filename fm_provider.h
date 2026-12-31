@@ -80,6 +80,9 @@ enum fm_err {
 	FM_ERR_INUSE = -12,   // object in use (e.g. a drawer held by an assign)
 	FM_ERR_LONG = -14,    // a name or path longer than can be used
 	FM_ERR_DISK = -13,    // another disk is where the path leads (fm_volume)
+	FM_ERR_WPROT = -16,   // the disk is write-protected
+	FM_ERR_ROOM = -15,    // no room to write an archive anew: it takes
+	                      // fm_arc_need_kb of free space
 };
 
 struct fm_provider; // opaque; registered implementations (amigados, zip, ...)
@@ -109,6 +112,14 @@ struct fm_file;
 // File access modes for open().
 #define FM_OPEN_READ  1
 #define FM_OPEN_WRITE 2
+#define FM_OPEN_CHANGE 3  // read and write an existing file, which keeps
+                          // what is in it (providers with FM_ATTR_NATIVE);
+                          // FM_ERR_WPROT, not a requester, if it cannot be
+#define FM_OPEN_REPLACE 4 // archives: write an entry that takes the place of
+                          // the one with that name when it is complete
+
+// How far finishing an archive has got, in bytes. Not 0 = cancel.
+typedef int (*fm_flush_step)(void *ctx, ULONG done, ULONG total);
 
 // Provider operation table. Every function is mandatory except where a
 // comment says a provider may return -FM_ERR_NOTSUP.
@@ -190,8 +201,23 @@ struct fm_provider_ops {
 	// (a batch of copies into it is complete). Archive providers write
 	// their index here; until then a new archive is incomplete. Callers
 	// flush the destination after every batch, also after an error or
-	// cancel. Returns 0 or FM_ERR_*.
-	int (*flush)(const char *path);
+	// cancel, which they pass on in err. Something deleted, renamed or
+	// replaced in an archive takes effect here, or not at all: with err,
+	// it is dropped. Returns 0 if everything reported as done is there,
+	// else FM_ERR_*. step (may be NULL) is called while an archive is
+	// written anew.
+	int (*flush)(const char *path, int err, fm_flush_step step, void *ctx);
+	// Archives only (NULL elsewhere; change changing-archives):
+	// unlink_tree(): delete path with everything in it at once. Nothing
+	//   is deleted if any of it is protected (FM_ERR_PROT), unless force.
+	// added(): was path written since the last flush()?
+	// can_change(): could something be deleted from the archive path is
+	//   in, with bytes less free space on its disk? 0 or FM_ERR_*.
+	// In an archive, a listing that was opened before a change goes on
+	// to show the archive as it was.
+	int (*unlink_tree)(const char *path, int force);
+	int (*added)(const char *path);
+	int (*can_change)(const char *path, ULONG bytes);
 	// Optional (may be NULL): no command is running. Give back memory
 	// that was kept for the length of a command (change memory-and-long-
 	// names: unpacking takes 33K, half of what a 512K Amiga has free).

@@ -18,9 +18,9 @@
 // (FM_ERR_NOTSUP).
 // Every entry's data is checked against its CRC-16 and size.
 //
-// Writing creates NEW archives with -lh5- (empty files -lh0-, drawers
-// -lhd-); existing archives are never modified (FM_ERR_NOTSUP), mirroring
-// fm_zip's write rules. Decoder and encoder memory is allocated per opened
+// Writing makes archives, adds to them, and deletes, renames and replaces
+// entries, as in fm_zip (fm_arc). New entries are -lh5- (empty files -lh0-,
+// drawers -lhd-). Decoder and encoder memory is allocated per opened
 // entry / write session (fm_mem_alloc), not from the pools.
 #pragma once
 

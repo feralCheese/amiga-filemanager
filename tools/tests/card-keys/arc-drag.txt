@@ -1,0 +1,42 @@
+w 40
+i 400
+k A-l
+n 60 bs
+t ARC:new
+k ret
+i 600
+m 271 108
+d
+m 200 170
+m 110 299
+s
+u
+i 1500
+s
+k A-l
+n 60 bs
+t ARC:mv.zip/w
+k ret
+i 600
+m 271 108
+d
+m 200 170
+m 110 321
+s
+u
+i 1500
+s
+k A-l
+n 60 bs
+t ARC:mv.zip/out
+k ret
+i 600
+m 271 108
+d
+m 200 170
+m 110 189
+s
+u
+i 1500
+s
+k A-q

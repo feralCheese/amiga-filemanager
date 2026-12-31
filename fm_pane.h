@@ -46,6 +46,9 @@ void fm_pane_detach(void);
 void fm_pane_open(const char *path);
 // Show path as an empty location without opening it: a drive without a
 // usable disk (change tree-improvements). Nothing is read, nothing asked.
+// Close the drawer if it is still being read: an archive is about to be
+// replaced. fm_pane_open() reads it again.
+void fm_pane_let_go(void);
 void fm_pane_open_empty(const char *path);
 // Read the shown drawer again in place (change auto-refresh): the scroll
 // position, the selection (by name, for entries still there) and the

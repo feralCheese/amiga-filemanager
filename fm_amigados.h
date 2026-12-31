@@ -10,7 +10,7 @@
 #define FM_ADOS_MAX_DIRS 6
 // Maximum files open at once (a copy needs two; an archive being listed or
 // read through another provider holds one each).
-#define FM_ADOS_MAX_FILES 6
+#define FM_ADOS_MAX_FILES 8
 
 extern const struct fm_provider_ops fm_amigados_ops;
 

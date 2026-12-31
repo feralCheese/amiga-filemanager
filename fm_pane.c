@@ -266,6 +266,10 @@ static void close_dir(void) {
 	loading = 0;
 }
 
+void fm_pane_let_go(void) {
+	close_dir();
+}
+
 // The computer root lists the drives as the tree does (no streaming
 // needed): mounted volumes "Work:", and drives without a usable disk as
 // "DF1: (No disk)" (change tree-improvements).

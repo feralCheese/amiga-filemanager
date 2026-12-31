@@ -1,0 +1,34 @@
+w 40
+i 400
+k A-l
+n 60 bs
+t ARC:src/sub
+k ret
+i 600
+k A-a
+w 5
+k A-c
+i 200
+k A-l
+n 60 bs
+t ARC:mid.zip
+k ret
+i 600
+s
+k A-v
+i 3000
+s
+k A-l
+n 60 bs
+t ARC:mid.zip/some
+k ret
+i 600
+k A-a
+w 5
+s
+k A-d
+q 900
+k L-v
+i 3000
+s
+k A-q

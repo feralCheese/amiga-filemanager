@@ -27,6 +27,7 @@
 #include "fm_lha.h"
 #include "fm_crc.h"
 #include "fm_sys.h"
+#include "fm_arc.h"
 #include "fm_lz5.h"
 #include "fm_lh1.h"
 #include "fm_lh2.h"
@@ -91,6 +92,7 @@ struct lent {
 	UBYTE kind, is_dir, multi;
 	UBYTE ringbits, offbits; // K_LZ5
 	UBYTE larc;              // K_LZS: 1 = -lz5-
+	UBYTE method[5];         // as stored: "-lh5-"
 	ULONG prot;
 };
 
@@ -99,7 +101,7 @@ struct ldir {
 	ULONG next;      // offset of the next header
 	UWORD plen;      // length of prefix
 	UWORD nseen;
-	UBYTE used, done;
+	UBYTE done;
 	char prefix[FM_MAX_PATH]; // directory inside the archive, "" or "a/b/"
 	ULONG seen[LSEEN];        // hashes of directory names already listed
 };
@@ -113,15 +115,19 @@ struct lfile {
 	void *dec;   // decoder state (fm_mem_alloc), decsize bytes
 	ULONG decsize;
 	UWORD crc, want_crc;
-	UBYTE used, kind;
+	UBYTE kind;
 };
 
 #define LFH_MAX 3 // archives open at once (e.g. one listed, one copied from)
 
 static struct lfh lfhs[LFH_MAX];
-static struct ldir ldirs[FM_LHA_MAX_DIRS];
-static struct lfile lfiles[FM_LHA_MAX_FILES];
+// Listings and entries take their memory while they are open: 1K and 0.5K
+// each (change changing-archives).
+static UBYTE ndirs, nfiles;
 static struct lsrc stat_src; // stat() scans with its own window
+static struct lsrc osrc;     // the archive being changed, as it was ...
+static struct lsrc wsrc;     // ... and the file being written, read back
+static struct lfh wfh;       // through the write handle
 static struct lent ltmp;     // scratch entry (stack is small)
 static UBYTE hbuf[HBUF];     // header scratch
 static char lnote[FM_MAX_COMMENT]; // comment of the header last read
@@ -186,41 +192,13 @@ static int split(const char *path, char *arch, const char **rel) {
 	return 0;
 }
 
-static int same_ci(const char *a, const char *b) {
-	while (*a && lower(*a) == lower(*b)) {
-		a++;
-		b++;
-	}
-	return *a == 0 && *b == 0;
-}
-
-static int prefix_ci(const char *s, const char *p, int n) {
-	int i;
-	for (i = 0; i < n; i++)
-		if (lower(s[i]) != lower(p[i]))
-			return 0;
-	return 1;
-}
-
-static ULONG name_hash(const char *s, int n) {
-	ULONG h = 2166136261UL; // FNV-1a, case-insensitive
-	int i;
-	for (i = 0; i < n; i++)
-		h = (h ^ (ULONG)lower((UBYTE)s[i])) * 16777619UL;
-	return h;
-}
-
-// Length of rel without trailing '/'.
-static int rel_len(const char *rel) {
-	int n = (int)strlen(rel);
-	while (n > 0 && rel[n - 1] == '/')
-		n--;
-	return n;
-}
+#define same_ci fm_arc_same_ci
+#define prefix_ci fm_arc_prefix_ci
+#define name_hash fm_arc_hash
+#define rel_len fm_arc_len
+#define ws fm_arc
 
 // ---- archive reader -----------------------------------------------------------
-
-static int same_ci(const char *a, const char *b);
 
 static int src_open(struct lsrc *s, const char *arch) {
 	struct fm_entry e;
@@ -300,6 +278,9 @@ static int src_fill(struct lsrc *s, ULONG off) {
 	if (n <= 0)
 		return n < 0 ? (int)n : FM_ERR_BADARCHIVE;
 	s->h->fpos += (ULONG)n;
+	if (s->h == &wfh && ws.hold_at != FM_ARC_NONE
+	    && ws.hold_at - off < (ULONG)n)
+		s->buf[ws.hold_at - off] = ws.hold; // (0 in the file so far)
 	s->base = off;
 	s->len = (UWORD)n;
 	return 0;
@@ -662,6 +643,7 @@ static int read_header(struct lsrc *s, ULONG off, struct lent *z) {
 	memset(z, 0, sizeof(*z));
 	fname[0] = pname[0] = lnote[0] = 0;
 	set_method(z, hbuf + 2);
+	memcpy(z->method, hbuf + 2, 5);
 	z->csize = rd32(hbuf + 7);
 	z->usize = rd32(hbuf + 11);
 	attr = hbuf[19];
@@ -830,24 +812,35 @@ static void fill(struct fm_entry *e, const struct lent *z, const char *nm,
 
 // Scan the archive for rel ("a/b" or "a/b/"). 1 = file (z filled),
 // 2 = directory (z filled if it has its own entry), 0 = not there, <0 error.
+// Of names that differ only in case, the one spelled like rel is taken.
 static int find_entry(struct lsrc *s, const char *rel, struct lent *z) {
-	ULONG off = 0;
-	int rlen = rel_len(rel), r, implied = 0;
+	ULONG off = 0, other = FM_ARC_NONE;
+	int rlen = rel_len(rel), r, i, implied = 0;
 
 	for (;;) {
 		r = read_header(s, off, z);
 		if (r <= 0)
 			break;
+		if (r == 1 && prefix_ci(z->name, rel, rlen)) {
+			if (z->name[rlen] == 0) {
+				if (z->is_dir)
+					return 2;
+				for (i = 0; i < rlen && z->name[i] == rel[i]; i++)
+					;
+				if (i == rlen)
+					return 1;
+				if (other == FM_ARC_NONE)
+					other = off;
+			}
+			if (z->name[rlen] == '/')
+				implied = 1; // "a/b/c" implies directory a/b
+		}
 		off = z->next;
-		if (r == 2 || !prefix_ci(z->name, rel, rlen))
-			continue;
-		if (z->name[rlen] == 0)
-			return z->is_dir ? 2 : 1;
-		if (z->name[rlen] == '/')
-			implied = 1; // "a/b/c" implies directory a/b
 	}
 	if (r < 0)
 		return r;
+	if (other != FM_ARC_NONE)
+		return read_header(s, other, z);
 	if (implied) {
 		lnote[0] = 0; // (the last header's)
 		memset(z, 0, sizeof(*z));
@@ -858,42 +851,21 @@ static int find_entry(struct lsrc *s, const char *rel, struct lent *z) {
 	return 0;
 }
 
-// ---- writing a new archive ---------------------------------------------------------
+// ---- writing ---------------------------------------------------------------------
 //
-// An archive is created by the first write (open for writing / mkdir) into
-// "X.lha/..." while X.lha does not exist yet; existing archives are never
-// modified. Entries get level-1 headers, OS 'A', the AmigaDOS protection
-// byte in the attribute field (as Amiga LhA writes it) and the directory
-// part in an extended header 0x02; files are packed with -lh5- (empty ones
-// stored as -lh0-), drawers are -lhd- entries. close() patches sizes and
-// CRC into the header (and its checksum); set_prot() patches the
-// attribute. flush() writes the end-of-archive byte.
-
-#define LIDX 256          // entries indexed for stat/set_prot/unlink
-#define NOPOS 0xFFFFFFFFUL
-
-static struct {
-	UBYTE active, writing;
-	int failed;           // FM_ERR_* of a write that failed
-	char arch[FM_MAX_PATH];
-	const struct fm_provider_ops *u;
-	struct fm_file *f;
-	ULONG fpos;           // position of the archive file handle
-	ULONG pos;            // end of the last complete entry
-	ULONG high;           // highest byte written so far
-	ULONG last, prev;     // header of the last entry (NOPOS: none)
-	UWORD count, nidx;
-	ULONG dostime;        // MS-DOS date/time of an entry until set_date()
-	UWORD crc;            // the entry being written
-	ULONG usize, csize, data;
-	ULONG cur_hash;       // its name hash, indexed on close
-	ULONG idx_hash[LIDX], idx_off[LIDX];
-} ws;
-
-static struct lsrc wsrc; // the archive being written, read back ...
-static struct lfh wfh;   // ... through the write handle
+// See fm_arc for how an archive is made and changed. New entries get level-1
+// headers, OS 'A', the AmigaDOS protection byte in the attribute field (as
+// Amiga LhA writes it) and the directory part in an extended header 0x02;
+// files are packed with -lh5- (empty ones stored as -lh0-), drawers are
+// -lhd- entries. close() patches sizes and CRC into the header (and its
+// checksum); set_prot() patches the attribute.
+//
+// Entries added to an archive start where its end marker is, a 0 byte. The
+// first byte of the first one is written as 0 too, until all are complete:
+// if the machine stops in between, the archive is what it was.
 
 static UBYTE whdr[HBUF + 3 + FM_MAX_PATH]; // header scratch
+static ULONG old_end; // where the old archive ends: its end marker
 
 static void wr16(UBYTE *p, ULONG v) {
 	p[0] = (UBYTE)v;
@@ -905,44 +877,8 @@ static void wr32(UBYTE *p, ULONG v) {
 	wr16(p + 2, v >> 16);
 }
 
-static int ws_seek(ULONG off) {
-	if (off != ws.fpos) {
-		int r = ws.u->seek(ws.f, off);
-		if (r)
-			return r;
-		ws.fpos = off;
-	}
-	return 0;
-}
-
-static int ws_put(ULONG off, const UBYTE *buf, ULONG n) {
-	LONG w;
-	int r = ws_seek(off);
-	if (r)
-		return r;
-	w = ws.u->write(ws.f, buf, n);
-	if (w < 0)
-		return (int)w;
-	ws.fpos += n;
-	if (ws.fpos > ws.high)
-		ws.high = ws.fpos;
-	return 0;
-}
-
-static int ws_get(ULONG off, UBYTE *buf, ULONG n) {
-	LONG got;
-	int r = ws_seek(off);
-	if (r)
-		return r;
-	got = ws.u->read(ws.f, buf, n);
-	if (got < 0)
-		return (int)got;
-	ws.fpos += (ULONG)got;
-	return got == (LONG)n ? 0 : FM_ERR_BADARCHIVE;
-}
-
-// Decode the header at off of the archive being written into *z: the
-// reader shares the write handle (its position is handed over and back).
+// Decode the header at off of the file being written into *z: the reader
+// shares the write handle (its position is handed over and back).
 static int ws_entry(ULONG off, struct lent *z) {
 	int r;
 
@@ -950,85 +886,11 @@ static int ws_entry(ULONG off, struct lent *z) {
 	wfh.f = ws.f;
 	wfh.fpos = ws.fpos;
 	wsrc.h = &wfh;
-	wsrc.size = ws.pos;
+	wsrc.size = ws.high;
 	wsrc.len = 0;
 	r = read_header(&wsrc, off, z);
 	ws.fpos = wfh.fpos;
 	return r == 1 ? 0 : r < 0 ? r : FM_ERR_BADARCHIVE;
-}
-
-// Header offset of rel in the archive being written, or NOPOS.
-static ULONG ws_find(const char *rel) {
-	int n = rel_len(rel), i;
-	ULONG h = name_hash(rel, n), off;
-
-	for (i = 0; i < ws.nidx; i++) {
-		if (ws.idx_hash[i] != h)
-			continue;
-		if (ws_entry(ws.idx_off[i], &ltmp) == 0
-		    && (int)strlen(ltmp.name) == n
-		    && prefix_ci(ltmp.name, rel, n))
-			return ws.idx_off[i];
-	}
-	if (ws.count <= LIDX)
-		return NOPOS;
-	// More entries than the index holds: walk the ones past it.
-	off = ws.idx_off[LIDX - 1];
-	if (ws_entry(off, &ltmp))
-		return NOPOS;
-	off = ltmp.next;
-	for (i = LIDX; i < ws.count; i++) {
-		ULONG here = off;
-		if (ws_entry(here, &ltmp))
-			return NOPOS;
-		if ((int)strlen(ltmp.name) == n && prefix_ci(ltmp.name, rel, n))
-			return here;
-		off = ltmp.next;
-	}
-	return NOPOS;
-}
-
-static void ws_index(ULONG hash, ULONG off) {
-	if (ws.nidx < LIDX) {
-		ws.idx_hash[ws.nidx] = hash;
-		ws.idx_off[ws.nidx++] = off;
-	}
-}
-
-// Start writing arch, or continue the session already writing it.
-static int ws_begin(const char *arch) {
-	struct fm_entry e;
-	const struct fm_provider_ops *u;
-	int r;
-
-	if (ws.active)
-		return same_ci(ws.arch, arch) ? 0 : FM_ERR_INUSE;
-	u = fm_provider_for_path(arch);
-	if (!u || u == &fm_lha_ops || !u->seek)
-		return FM_ERR_NOTSUP;
-	if (u->stat(arch, &e) == 0)
-		return FM_ERR_NOTSUP; // existing archives are not modified
-	r = fm_lh5w_init(); // encoder memory, held until flush()
-	if (r)
-		return r;
-	ws.f = u->open(arch, FM_OPEN_WRITE);
-	if (!ws.f) {
-		fm_lh5w_release();
-		return u->error ? u->error() : FM_ERR_IO;
-	}
-	ws.u = u;
-	memcpy(ws.arch, arch, FM_MAX_PATH);
-	ws.fpos = ws.pos = ws.high = 0;
-	ws.last = ws.prev = NOPOS;
-	ws.count = ws.nidx = 0;
-	ws.writing = 0;
-	ws.failed = 0;
-	fm_sys_now(&e);
-	ws.dostime = fm_dos_stamp(&e);
-	ws.active = 1;
-	memcpy(claim_path, arch, FM_MAX_PATH); // it is a file now
-	claim_ok = 1;
-	return 0;
 }
 
 static void header_sum(UBYTE *h) {
@@ -1039,14 +901,15 @@ static void header_sum(UBYTE *h) {
 }
 
 // Write a level-1 header for rel at off; *hlen = its length with the
-// extended header. dir: a -lhd- entry. note: its comment, "" for none; it
-// goes into the name field behind a NUL, as Amiga LhA writes it.
+// extended header. note: its comment, "" for none; it goes into the name
+// field behind a NUL, as Amiga LhA writes it. old: the entry this one was
+// (it gets a new name), or NULL.
 static int ws_header(ULONG off, const char *rel, int dir, ULONG prot,
-		     const char *note, ULONG *hlen) {
+		     const char *note, const struct lent *old, ULONG *hlen) {
 	int n = rel_len(rel), cut = n, nl, dl, i;
 	int cl = note[0] ? (int)strlen(note) + 1 : 0; // with the NUL before it
-	UBYTE *h = whdr;
-	ULONG hs;
+	UBYTE *h = whdr, method[5], os = 'A';
+	ULONG hs, stamp = ws.dostime, csize = 0;
 
 	if (n == 0)
 		return FM_ERR_NOTFOUND;
@@ -1057,7 +920,18 @@ static int ws_header(ULONG off, const char *rel, int dir, ULONG prot,
 	nl = n - cut;
 	dl = dir ? n : (cut > 0 ? cut - 1 : 0);
 	if (nl + cl > 200)
-		return FM_ERR_NOMEM;
+		return FM_ERR_LONG;
+	memcpy(method, dir ? "-lhd-" : "-lh5-", 5);
+	if (old) {
+		struct fm_entry e;
+		if (!dir)
+			memcpy(method, old->method, 5);
+		csize = old->csize;
+		fill(&e, old, "", 0, dir);
+		stamp = fm_date_usable(&e) ? fm_dos_stamp(&e) : 0;
+		if (old->kind == K_UNSUP && method[3] == '7')
+			os = ' '; // LHark's own -lh7- is known by this
+	}
 	memcpy(h + 22, rel + cut, (unsigned long)nl);
 	if (cl) {
 		h[22 + nl] = 0;
@@ -1066,15 +940,15 @@ static int ws_header(ULONG off, const char *rel, int dir, ULONG prot,
 	}
 	hs = 25 + (ULONG)nl;
 	h[0] = (UBYTE)hs;
-	memcpy(h + 2, dir ? "-lhd-" : "-lh5-", 5);
-	wr32(h + 7, dl ? 3 + (ULONG)dl + 1 : 0); // packed size + ext header
-	wr32(h + 11, 0);
-	wr32(h + 15, ws.dostime);
+	memcpy(h + 2, method, 5);
+	wr32(h + 7, csize + (dl ? 3 + (ULONG)dl + 1 : 0)); // with the ext header
+	wr32(h + 11, old ? old->usize : 0);
+	wr32(h + 15, stamp);
 	h[19] = (UBYTE)((prot ^ 0x0F) & 0xFF); // AmigaDOS: r/w/e/d inverted
 	h[20] = 1;
 	h[21] = (UBYTE)nl;
-	wr16(h + 22 + nl, 0);   // CRC-16, patched on close
-	h[24 + nl] = 'A';       // made on an Amiga
+	wr16(h + 22 + nl, old ? old->crc : 0); // CRC-16, patched on close
+	h[24 + nl] = os;
 	wr16(h + 25 + nl, dl ? 3 + (ULONG)dl + 1 : 0);
 	*hlen = hs + 2;
 	if (dl) { // extended header 0x02: the directory, 0xFF separated
@@ -1087,14 +961,182 @@ static int ws_header(ULONG off, const char *rel, int dir, ULONG prot,
 		*hlen += 3 + (ULONG)dl + 1;
 	}
 	header_sum(h);
-	return ws_put(off, h, *hlen);
+	return fm_arc_put(off, h, *hlen);
 }
+
+// ---- what fm_arc asks for
+
+static int arc_scan(void) {
+	ULONG off = 0;
+	int r = src_open(&osrc, ws.arch);
+
+	if (!r && osrc.size == 0)
+		r = FM_ERR_BADARCHIVE;
+	while (!r) {
+		r = read_header(&osrc, off, &ltmp);
+		if (r <= 0) {
+			if (!r && !off && osrc.size > 1)
+				r = FM_ERR_BADARCHIVE; // begins with a 0: no LHA
+			break;
+		}
+		if (ltmp.multi)
+			r = FM_ERR_NOTSUP; // continued in another archive
+		else
+			r = fm_arc_add(ltmp.name, off, r == 2 ? FM_ARC_HID : 0);
+		off = ltmp.next;
+	}
+	old_end = off;
+	return r;
+}
+
+static void arc_unscan(void) {
+	src_close(&osrc);
+}
+
+static int arc_info(const struct fm_arc_rec *rec, struct fm_arc_info *i) {
+	int r;
+	if (rec->flags & FM_ARC_NEW) {
+		r = ws_entry(rec->at, &ltmp);
+	} else {
+		r = read_header(&osrc, rec->at, &ltmp);
+		r = r > 0 ? 0 : r ? r : FM_ERR_BADARCHIVE;
+	}
+	if (r)
+		return r;
+	memcpy(i->name, ltmp.name, FM_MAX_PATH);
+	i->dir = ltmp.is_dir;
+	i->prot = ltmp.prot;
+	i->csize = ltmp.csize;
+	return 0;
+}
+
+static LONG arc_oread(ULONG off, UBYTE *buf, ULONG n) {
+	return src_read(&osrc, off, buf, n);
+}
+
+static int arc_extend(void) {
+	ws.pos = ws.hold_at = ws.added = old_end;
+	return 0;
+}
+
+static int arc_mkdir(const char *rel) {
+	ULONG hlen;
+	int r = ws_header(ws.pos, rel, 1, RWED, "", 0, &hlen);
+	if (!r)
+		r = fm_arc_add(rel, ws.pos, FM_ARC_NEW);
+	if (r)
+		return r;
+	ws.last = ws.pos;
+	ws.pos += hlen;
+	return 0;
+}
+
+// Copy what stays, in runs as long as possible.
+static int keep_entries(void) {
+	struct fm_arc_blk *b = ws.first;
+	struct fm_arc_rec *k;
+	ULONG from = 0, to = 0, hlen; // the run
+	UWORD i = 0;
+	int r = 0, moved;
+
+	// Each entry goes on to the next record that is not only a drawer.
+	for (k = fm_arc_each(&b, &i); !r && k && !(k->flags & FM_ARC_NEW);) {
+		struct fm_arc_rec *cur = k;
+		ULONG end;
+		while ((k = fm_arc_each(&b, &i)) != 0 && (k->flags & FM_ARC_SUB)
+		       && !(k->flags & FM_ARC_NEW))
+			;
+		end = k && !(k->flags & FM_ARC_NEW) ? k->at : old_end;
+		if (cur->flags & (FM_ARC_GONE | FM_ARC_SUB))
+			continue;
+		moved = 0;
+		if (ws.rens && !(cur->flags & FM_ARC_HID)) {
+			r = read_header(&osrc, cur->at, &ltmp);
+			if (r != 1)
+				return r < 0 ? r : FM_ERR_BADARCHIVE;
+			r = 0;
+			moved = fm_arc_newname(ltmp.name);
+			if (moved < 0)
+				return moved;
+		}
+		if (cur->at != to || moved) {
+			r = fm_arc_copy(from, to - from);
+			from = to = cur->at;
+		}
+		if (moved && !r) {
+			r = ws_header(ws.pos, ltmp.name, ltmp.is_dir, ltmp.prot,
+				      lnote, &ltmp, &hlen);
+			ws.pos += hlen;
+			from = ltmp.data;
+		}
+		to = end;
+	}
+	return r ? r : fm_arc_copy(from, to - from);
+}
+
+static int arc_finish(void) {
+	static const UBYTE marker = 0;
+	int r = ws.mode == FM_ARC_REWRITE ? keep_entries() : 0;
+
+	while (!r) {
+		// Bytes after it (an entry cut off by a cancel was longer than
+		// what replaced it; KS1.3 cannot shorten a file) are ignored
+		// by readers.
+		r = fm_arc_put(ws.pos, &marker, 1);
+		if (!r || !ws.nnew || ws.mode == FM_ARC_REWRITE)
+			break;
+		fm_arc_cut(); // no room even for that: without the last one
+		if (!fm_arc_put(ws.pos, &marker, 1))
+			break; // (r says that something is missing)
+		r = 0;
+	}
+	if (ws.hold_at != FM_ARC_NONE && ws.nnew) { // now they count
+		UBYTE first = ws.hold;
+		ULONG at = ws.hold_at;
+		int e;
+		ws.hold_at = FM_ARC_NONE;
+		e = fm_arc_put(at, &first, 1);
+		if (!r)
+			r = e;
+	}
+	return r;
+}
+
+static int arc_check(const char *path, ULONG count) {
+	ULONG off = 0;
+	int r = src_open(&osrc, path);
+
+	while (!r && (r = read_header(&osrc, off, &ltmp)) > 0) {
+		off = ltmp.next;
+		count--;
+		r = 0;
+	}
+	src_close(&osrc);
+	return r ? r : count ? FM_ERR_BADARCHIVE : 0;
+}
+
+static const struct fm_arc_fmt arc_fmt = {
+	.split = split,
+	.ops = &fm_lha_ops,
+	.scan = arc_scan,
+	.unscan = arc_unscan,
+	.info = arc_info,
+	.oread = arc_oread,
+	.extend = arc_extend,
+	.mkdir = arc_mkdir,
+	.finish = arc_finish,
+	.check = arc_check,
+	.pack = fm_lh5w_init, // the encoder's memory
+	.unpack = fm_lh5w_release,
+};
+
+// ---- an entry
 
 // Packed bytes from fm_lh5w go straight after the header.
 static LONG ws_out(void *ctx, const UBYTE *buf, ULONG n) {
 	int r;
 	(void)ctx;
-	r = ws_put(ws.data + ws.csize, buf, n);
+	r = fm_arc_put(ws.data + ws.csize, buf, n);
 	if (r)
 		return r;
 	ws.csize += n;
@@ -1107,20 +1149,33 @@ static void use_note(char *note) {
 	next_note[0] = 0;
 }
 
-static struct fm_file *ws_open(const char *arch, const char *rel) {
+static struct fm_file *ws_open(const char *arch, const char *rel, int replace) {
 	char note[FM_MAX_COMMENT];
 	ULONG hlen = 0;
-	int r = ws_begin(arch);
+	int r = fm_arc_begin(&arc_fmt, arch);
 	use_note(note);
 
 	if (!r && ws.writing)
 		r = FM_ERR_INUSE; // one entry at a time
-	if (!r && ws_find(rel) != NOPOS)
-		r = FM_ERR_EXISTS;
+	if (!r) {
+		int there = fm_arc_find(rel, 0, 0);
+		if (there < 0)
+			r = there;
+		else if (there && (!replace || there == 2 || fm_arc_added(rel)))
+			r = FM_ERR_EXISTS;
+		else if (there)
+			r = fm_arc_rewrite();
+		else
+			replace = 0;
+	}
+	if (!r)
+		r = fm_arc_pack();
+	if (!r)
+		r = fm_arc_out();
 	if (!r)
 		r = fm_lh5w_begin(ws_out, 0);
 	if (!r) {
-		r = ws_header(ws.pos, rel, 0, RWED, note, &hlen);
+		r = ws_header(ws.pos, rel, 0, RWED, note, 0, &hlen);
 		if (r)
 			fm_lh5w_abort();
 	}
@@ -1128,13 +1183,11 @@ static struct fm_file *ws_open(const char *arch, const char *rel) {
 		fail(r);
 		return 0;
 	}
-	ws.prev = ws.last;
-	ws.last = ws.pos;
+	ws.cur = ws.pos;
 	ws.data = ws.pos + hlen;
-	ws.crc = 0;
-	ws.usize = ws.csize = 0;
-	ws.cur_hash = name_hash(rel, rel_len(rel));
+	ws.crc = ws.usize = ws.csize = 0;
 	ws.failed = 0;
+	ws.replace = (UBYTE)replace;
 	ws.writing = 1;
 	return (struct fm_file *)&ws;
 }
@@ -1145,7 +1198,7 @@ static LONG ws_write(const void *buf, ULONG len) {
 		return fail(FM_ERR_IO);
 	if (ws.failed)
 		return fail(ws.failed);
-	ws.crc = fm_crc16(ws.crc, (const UBYTE *)buf, len);
+	ws.crc = fm_crc16((UWORD)ws.crc, (const UBYTE *)buf, len);
 	ws.usize += len;
 	r = fm_lh5w_write((const UBYTE *)buf, len);
 	if (r) {
@@ -1157,9 +1210,9 @@ static LONG ws_write(const void *buf, ULONG len) {
 
 // Re-read the base header at off into whdr (hs + 2 bytes).
 static int ws_base(ULONG off) {
-	int r = ws_get(off, whdr, 1);
+	int r = fm_arc_get(off, whdr, 1);
 	if (!r)
-		r = ws_get(off, whdr, (ULONG)whdr[0] + 2);
+		r = fm_arc_get(off, whdr, (ULONG)whdr[0] + 2);
 	return r;
 }
 
@@ -1176,7 +1229,7 @@ static int ws_close(void) {
 		r = fm_lh5w_end();
 	}
 	if (!r)
-		r = ws_base(ws.last);
+		r = ws_base(ws.cur);
 	if (!r) {
 		ULONG ext = rd32(whdr + 7); // the extended header bytes
 		nl = whdr[21];
@@ -1186,15 +1239,21 @@ static int ws_close(void) {
 		wr32(whdr + 11, ws.usize);
 		wr16(whdr + 22 + nl, ws.crc);
 		header_sum(whdr);
-		r = ws_put(ws.last, whdr, (ULONG)whdr[0] + 2);
+		r = fm_arc_put(ws.cur, whdr, (ULONG)whdr[0] + 2);
 	}
+	if (!r) {
+		ws.pos = ws.data + ws.csize;
+		r = ws_entry(ws.cur, &ltmp);
+	}
+	if (!r)
+		r = fm_arc_add(ltmp.name, ws.cur, FM_ARC_NEW);
 	if (r) { // drop the entry: the next one overwrites it
-		ws.last = ws.prev;
+		ws.pos = ws.cur;
 		return fail(r);
 	}
-	ws_index(ws.cur_hash, ws.last);
-	ws.pos = ws.data + ws.csize;
-	ws.count++;
+	ws.last = ws.cur;
+	if (ws.replace && (r = fm_arc_replaced()) != 0)
+		return fail(r);
 	return 0;
 }
 
@@ -1214,7 +1273,7 @@ static int lha_claims(const char *path) {
 		return 0;
 	// The archive being written: its file is open for writing, so its
 	// own provider calls it "in use" - but it is ours until flush().
-	if (ws.active && same_ci(ws.arch, arch))
+	if (fm_arc_active(&arc_fmt, arch))
 		return 10;
 	if (claim_path[0] && same_ci(claim_path, arch))
 		return claim_ok ? 10 : 0;
@@ -1234,22 +1293,18 @@ static int lha_claims(const char *path) {
 
 static struct fm_file *lha_opendir(const char *path) {
 	const char *rel;
-	struct ldir *d = 0;
-	int i, r, n;
+	struct ldir *d;
+	int r, n;
 
 	if (!split(path, arch, &rel)) {
 		fail(FM_ERR_NOTFOUND);
 		return 0;
 	}
-	if (ws.active && same_ci(ws.arch, arch)) {
-		fail(FM_ERR_INUSE); // being written: listable after flush()
+	if (fm_arc_writing(&arc_fmt, arch)) {
+		fail(FM_ERR_INUSE); // listable after flush()
 		return 0;
 	}
-	for (i = 0; i < FM_LHA_MAX_DIRS; i++)
-		if (!ldirs[i].used) {
-			d = &ldirs[i];
-			break;
-		}
+	d = ndirs < FM_LHA_MAX_DIRS ? fm_mem_alloc(sizeof(*d)) : 0;
 	if (!d) {
 		fail(FM_ERR_NOMEM);
 		return 0;
@@ -1259,13 +1314,14 @@ static struct fm_file *lha_opendir(const char *path) {
 		r = FM_ERR_BADARCHIVE; // an empty file is no archive
 	if (!r) { // the first header must parse: otherwise not an LHA file
 		r = read_header(&d->src, 0, &ltmp);
-		if (r == 0)
+		if (r == 0 && d->src.size > 1) // (an empty archive: one 0)
 			r = FM_ERR_BADARCHIVE;
 		else if (r > 0)
 			r = 0;
 	}
 	if (r) {
 		src_close(&d->src);
+		fm_mem_free(d, sizeof(*d));
 		fail(r);
 		return 0;
 	}
@@ -1278,7 +1334,7 @@ static struct fm_file *lha_opendir(const char *path) {
 	d->nseen = 0;
 	d->next = 0;
 	d->done = 0;
-	d->used = 1;
+	ndirs++;
 	return (struct fm_file *)d;
 }
 
@@ -1330,7 +1386,8 @@ static LONG lha_readdir(struct fm_file *f, struct fm_entry *e) {
 static int lha_closedir(struct fm_file *f) {
 	struct ldir *d = (struct ldir *)f;
 	src_close(&d->src);
-	d->used = 0;
+	fm_mem_free(d, sizeof(*d));
+	ndirs--;
 	return 0;
 }
 
@@ -1351,11 +1408,13 @@ static int lha_stat(const char *path, struct fm_entry *e) {
 		e->prot = RWED;
 		return 0;
 	}
-	if (ws.active && same_ci(ws.arch, arch)) { // being written
-		ULONG off = ws_find(rel);
-		r = off == NOPOS ? 0 : ws_entry(off, &ltmp);
-		if (!r && off != NOPOS)
-			r = ltmp.is_dir ? 2 : 1;
+	if (fm_arc_look(&arc_fmt, arch)) {
+		struct fm_arc_rec *rec;
+		r = fm_arc_find(rel, &rec, 0); // (leaves the entry in ltmp)
+		if (r > 0 && (rec->flags & FM_ARC_SUB)) {
+			memset(&ltmp, 0, sizeof(ltmp));
+			lnote[0] = 0;
+		}
 	} else {
 		r = src_open(&stat_src, arch);
 		if (!r)
@@ -1395,25 +1454,21 @@ static int lha_in(void *ctx, UBYTE *buf, ULONG max) {
 
 static struct fm_file *lha_open(const char *path, ULONG mode) {
 	const char *rel;
-	struct lfile *lf = 0;
+	struct lfile *lf;
 	struct lent *z = &ltmp;
-	int i, r;
+	int r;
 
 	if (!split(path, arch, &rel) || !*rel) {
 		fail(FM_ERR_NOTSUP);
 		return 0;
 	}
 	if (mode != FM_OPEN_READ)
-		return ws_open(arch, rel); // new archives only
-	if (ws.active && same_ci(ws.arch, arch)) {
+		return ws_open(arch, rel, mode == FM_OPEN_REPLACE);
+	if (fm_arc_writing(&arc_fmt, arch)) {
 		fail(FM_ERR_INUSE);
 		return 0;
 	}
-	for (i = 0; i < FM_LHA_MAX_FILES; i++)
-		if (!lfiles[i].used) {
-			lf = &lfiles[i];
-			break;
-		}
+	lf = nfiles < FM_LHA_MAX_FILES ? fm_mem_alloc(sizeof(*lf)) : 0;
 	if (!lf) {
 		fail(FM_ERR_NOMEM);
 		return 0;
@@ -1421,7 +1476,14 @@ static struct fm_file *lha_open(const char *path, ULONG mode) {
 	lf->dec = 0;
 	r = src_open(&lf->src, arch);
 	if (!r) {
-		r = find_entry(&lf->src, rel, z);
+		struct fm_arc_rec *rec;
+		if (!fm_arc_look(&arc_fmt, arch))
+			r = find_entry(&lf->src, rel, z);
+		else { // (leaves the entry in *z)
+			r = fm_arc_find(rel, &rec, 0);
+			if (r > 0 && (rec->flags & FM_ARC_NEW))
+				r = FM_ERR_INUSE; // written by this command
+		}
 		if (r == 0)
 			r = FM_ERR_NOTFOUND;
 		else if (r == 2)
@@ -1482,10 +1544,11 @@ static struct fm_file *lha_open(const char *path, ULONG mode) {
 			fm_mem_free(lf->dec, lf->decsize);
 		lf->dec = 0;
 		src_close(&lf->src);
+		fm_mem_free(lf, sizeof(*lf));
 		fail(r);
 		return 0;
 	}
-	lf->used = 1;
+	nfiles++;
 	return (struct fm_file *)lf;
 }
 
@@ -1539,7 +1602,8 @@ static int lha_close(struct fm_file *f) {
 		fm_mem_free(lf->dec, lf->decsize);
 	lf->dec = 0;
 	src_close(&lf->src);
-	lf->used = 0;
+	fm_mem_free(lf, sizeof(*lf));
+	nfiles--;
 	return 0;
 }
 
@@ -1549,90 +1613,91 @@ static LONG lha_write(struct fm_file *f, const void *buf, ULONG len) {
 	return ws_write(buf, len);
 }
 
-// The archive being written, if path is inside it (rel = the part after).
-static int in_session(const char *path, const char **rel) {
-	return split(path, arch, rel) && ws.active && same_ci(ws.arch, arch);
+static int lha_unlink(const char *path, int force) {
+	(void)force;
+	return fail(fm_arc_at(&arc_fmt, path, FM_ARC_DEL));
 }
 
-static int lha_unlink(const char *path, int force) {
-	const char *rel;
-	ULONG off;
+static int lha_unlink_tree(const char *path, int force) {
+	return fail(fm_arc_at(&arc_fmt, path, force ? FM_ARC_FORCE : FM_ARC_TREE));
+}
 
-	(void)force;
-	if (!in_session(path, &rel) || !*rel)
-		return fail(FM_ERR_NOTSUP); // archives are not modified in place
-	off = ws_find(rel);
-	if (off == NOPOS)
-		return fail(FM_ERR_NOTFOUND);
-	if (off != ws.last || ws.writing)
-		return fail(FM_ERR_NOTSUP); // only the entry just written
-	// Cut it off (a cancelled or failed copy): the next entry, or the
-	// end marker, is written over it.
-	ws.pos = off;
-	ws.last = ws.prev;
-	ws.prev = NOPOS;
-	ws.count--;
-	if (ws.nidx > 0 && ws.idx_off[ws.nidx - 1] == off)
-		ws.nidx--;
-	return 0;
+static int lha_added(const char *path) {
+	return fm_arc_at(&arc_fmt, path, FM_ARC_ASK_ADDED) > 0;
 }
 
 static int lha_rename(const char *oldpath, const char *newpath) {
-	(void)oldpath;
-	(void)newpath;
-	return fail(FM_ERR_NOTSUP);
+	return fail(fm_arc_move(&arc_fmt, oldpath, newpath));
 }
 
-static int lha_mkdir(const char *path) {
+static int lha_can_change(const char *path, ULONG bytes) {
+	return fail(fm_arc_can_change(&arc_fmt, path, bytes));
+}
+
+static int make_dir(const char *path) {
 	char note[FM_MAX_COMMENT];
 	const char *rel;
 	ULONG hlen;
-	int r;
+	int r = fm_arc_session(&arc_fmt, path, &rel);
 
 	use_note(note);
-	if (!split(path, arch, &rel))
-		return fail(FM_ERR_NOTSUP);
-	r = ws_begin(arch);
+	if (r || !*rel)
+		return r; // the archive itself: created
+	r = fm_arc_find(rel, 0, 0);
 	if (r)
-		return fail(r);
+		return r < 0 ? r : FM_ERR_EXISTS;
+	r = fm_arc_out();
+	if (!r)
+		r = ws_header(ws.pos, rel, 1, RWED, note, 0, &hlen);
+	if (!r)
+		r = fm_arc_add(rel, ws.pos, FM_ARC_NEW);
+	if (!r) {
+		ws.last = ws.pos;
+		ws.pos += hlen;
+	}
+	return r;
+}
+
+static int lha_mkdir(const char *path) {
+	int r = make_dir(path);
+	return r ? fail(r) : 0;
+}
+
+// The base header of an entry this command has written, into whdr.
+static int own_header(const char *path, ULONG *off) {
+	struct fm_arc_rec *rec;
+	const char *rel;
+	int r;
+
+	*off = FM_ARC_NONE;
+	if (!fm_arc_inside(&arc_fmt, path, &rel))
+		return FM_ERR_NOTSUP;
 	if (!*rel)
-		return 0; // the archive itself: created
-	if (ws.writing)
-		return fail(FM_ERR_INUSE);
-	if (ws_find(rel) != NOPOS)
-		return fail(FM_ERR_EXISTS);
-	r = ws_header(ws.pos, rel, 1, RWED, note, &hlen);
-	if (r)
-		return fail(r);
-	ws.prev = ws.last;
-	ws.last = ws.pos;
-	ws_index(name_hash(rel, rel_len(rel)), ws.pos);
-	ws.pos += hlen;
-	ws.count++;
-	return 0;
+		return 0;
+	r = fm_arc_find(rel, &rec, 0);
+	if (r <= 0)
+		return r ? r : FM_ERR_NOTFOUND;
+	if (!(rec->flags & FM_ARC_NEW) || (rec->flags & FM_ARC_SUB))
+		return FM_ERR_NOTSUP;
+	*off = rec->at;
+	return ws_base(*off);
 }
 
 static int lha_set_prot(const char *path, ULONG mask, ULONG setbits,
 			ULONG clearbits) {
-	const char *rel;
 	ULONG off, old;
-	int r;
+	int r = own_header(path, &off);
 
-	if (!in_session(path, &rel))
-		return fail(FM_ERR_NOTSUP);
-	if (!*rel)
-		return 0;
-	off = ws_find(rel);
-	if (off == NOPOS)
-		return fail(FM_ERR_NOTFOUND);
-	r = ws_base(off);
-	if (r)
-		return fail(r);
-	old = ((ULONG)whdr[19] ^ 0x0F) & FM_PROT_ALL;
-	old = ((old & ~(clearbits & mask)) | (setbits & mask)) & FM_PROT_ALL;
-	whdr[19] = (UBYTE)((old ^ 0x0F) & 0xFF);
-	header_sum(whdr);
-	r = ws_put(off, whdr, (ULONG)whdr[0] + 2);
+	if (!r && off != FM_ARC_NONE) {
+		old = ((ULONG)whdr[19] ^ 0x0F) & FM_PROT_ALL;
+		old = ((old & ~(clearbits & mask)) | (setbits & mask))
+		      & FM_PROT_ALL;
+		whdr[19] = (UBYTE)((old ^ 0x0F) & 0xFF);
+		header_sum(whdr);
+		r = fm_arc_put(off, whdr, (ULONG)whdr[0] + 2);
+		if (r)
+			fm_arc_broken(off, r);
+	}
 	return r ? fail(r) : 0;
 }
 
@@ -1655,52 +1720,38 @@ static void lha_next_comment(const char *text) {
 
 // The entry's own date in place of the time of packing.
 static int lha_set_date(const char *path, const struct fm_entry *e) {
-	const char *rel;
 	ULONG off;
-	int r;
+	int r = own_header(path, &off);
 
-	if (!in_session(path, &rel))
-		return fail(FM_ERR_NOTSUP);
-	if (!*rel)
-		return 0;
-	off = ws_find(rel);
-	if (off == NOPOS)
-		return fail(FM_ERR_NOTFOUND);
-	r = ws_base(off);
-	if (r)
-		return fail(r);
-	wr32(whdr + 15, fm_dos_stamp(e));
-	header_sum(whdr);
-	r = ws_put(off, whdr, (ULONG)whdr[0] + 2);
+	if (!r && off != FM_ARC_NONE) {
+		wr32(whdr + 15, fm_dos_stamp(e));
+		header_sum(whdr);
+		r = fm_arc_put(off, whdr, (ULONG)whdr[0] + 2);
+		if (r)
+			fm_arc_broken(off, r);
+	}
 	return r ? fail(r) : 0;
 }
 
-// Finish the archive being written: the end-of-archive byte, close.
-static int lha_flush(const char *path) {
+// Finish what was done to the archive.
+static int lha_flush(const char *path, int err, fm_flush_step step, void *ctx) {
 	const char *rel;
-	UBYTE end = 0;
 	int r;
 
-	if (!in_session(path, &rel))
+	if (!fm_arc_inside(&arc_fmt, path, &rel))
 		return 0;
 	if (ws.writing) { // an entry left open: drop it
 		fm_lh5w_abort();
 		ws.writing = 0;
-		ws.last = ws.prev;
 	}
-	// Bytes after it (an entry cut off by a cancel was longer than what
-	// replaced it; KS1.3 cannot shorten a file) are ignored by readers.
-	r = ws_put(ws.pos, &end, 1);
-	ws.u->close(ws.f);
-	ws.active = 0;
-	fm_lh5w_release();
+	r = fm_arc_flush(err, step, ctx);
 	return r ? fail(r) : 0;
 }
 
 const struct fm_provider_ops fm_lha_ops = {
 	.name = "lha",
 	// Shown, not editable: protection bits come from the archive's Amiga
-	// metadata; nothing in an archive can be changed in place.
+	// metadata.
 	.attributes = FM_ATTR_SIZE | FM_ATTR_DATE | FM_ATTR_PROT,
 	.prot_bits = 0,
 	.archive_ext = ".lha", // .lzh is read too: create proposes .lha only
@@ -1724,4 +1775,7 @@ const struct fm_provider_ops fm_lha_ops = {
 	.next_comment = lha_next_comment,
 	.volinfo = 0,
 	.flush = lha_flush,
+	.unlink_tree = lha_unlink_tree,
+	.added = lha_added,
+	.can_change = lha_can_change,
 };

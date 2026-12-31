@@ -1,0 +1,86 @@
+w 40
+i 300
+k A-l
+n 60 bs
+t CARD:b
+k ret
+i 400
+k A-a
+w 5
+k A-c
+i 100
+k A-l
+n 60 bs
+t CARD:z/X.zip
+k ret
+i 400
+k A-v
+i 600
+s
+k A-n
+w 15
+n 14 bs
+t Neu
+k ret
+i 900
+s
+k A-l
+n 60 bs
+t CARD:z/X.zip/two
+k ret
+i 400
+k A-a
+w 5
+k A-r
+w 15
+n 14 bs
+t renamed
+k ret
+i 900
+s
+k A-l
+n 60 bs
+t CARD:z/X.zip/one
+k ret
+i 400
+k A-a
+w 5
+k A-d
+q 100
+k L-v
+i 900
+s
+k A-l
+n 60 bs
+t CARD:a
+k ret
+i 400
+k A-a
+w 5
+k A-r
+w 15
+n 14 bs
+t plain
+k ret
+i 900
+k A-a
+w 5
+k A-c
+i 100
+k A-l
+n 60 bs
+t CARD:z/X.zip
+k ret
+i 400
+k A-v
+w 40
+s
+k r
+i 900
+s
+k A-v
+w 40
+k s
+i 900
+s
+k A-q

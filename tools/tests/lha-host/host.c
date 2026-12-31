@@ -10,12 +10,25 @@
 //                                     set from a name hash, printed)
 //   lhahost packcut ARCH SRC...       as pack, but the last file is cut off
 //                                     again (cancel) before the next one
+//   lhahost change ARCH OP...         one command that changes ARCH:
+//        add:FILE=REL  replace:FILE=REL  cut:FILE=REL (written, taken back)
+//        mkdir:REL  del:REL  rm:REL (tree)  force:REL  mv:REL=REL  stat:REL
+//        cancel (at the end: drop it)  other: (another program changes ARCH)
+//
+// ARCH may be a .lha or a .zip. For "change", these make the disk fail:
+//   FAIL=n:error   the n-th change of the disk fails, later ones work
+//   FAIL=n:full    from the n-th on, no file can grow
+//   FAIL=n:stop    the n-th is done by half, and the machine stops (exit 9)
+//   FREE=kb        the free space the disk reports
+// It prints how many changes of the disk there were.
 //
 // Built by build.sh. Exit status 0 = everything succeeded.
 #include <ctype.h>
 #include <dirent.h>
 #include <direct.h>
 #include <errno.h>
+#include <io.h>
+#include <time.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -23,6 +36,7 @@
 
 #include "fm_provider.h"
 #include "fm_lha.h"
+#include "fm_zip.h"
 #include "fm_sys.h"
 
 // ---- stubs for the Amiga side -------------------------------------------------
@@ -72,6 +86,23 @@ struct hfile {
 
 static int herr;
 
+// ---- a disk that fails (see above)
+static long disk_ops, fail_at_op;
+static enum { F_NONE, F_ERROR, F_FULL, F_STOP } fail_how;
+
+// 1 = this change must fail; for F_STOP the caller does half of it.
+static int disk_fails(void) {
+	disk_ops++;
+	return fail_how != F_NONE
+	       && (fail_how == F_FULL ? disk_ops >= fail_at_op
+				      : disk_ops == fail_at_op);
+}
+
+static void machine_stops(void) {
+	fflush(0);
+	_exit(9);
+}
+
 static int host_error(void) {
 	return herr;
 }
@@ -90,6 +121,15 @@ static int host_stat(const char *path, struct fm_entry *e) {
 	e->is_dir = S_ISDIR(st.st_mode) ? 1 : 0;
 	e->type = e->is_dir ? FM_TYPE_DIR : FM_TYPE_FILE;
 	e->size = e->is_dir ? 0 : (ULONG)st.st_size;
+	{
+		struct tm *t = localtime(&st.st_mtime);
+		e->year = (UWORD)(1900 + t->tm_year);
+		e->month = (UBYTE)(t->tm_mon + 1);
+		e->day = (UBYTE)t->tm_mday;
+		e->hour = (UBYTE)t->tm_hour;
+		e->minute = (UBYTE)t->tm_min;
+		e->second = (UBYTE)t->tm_sec;
+	}
 	e->prot = FM_PROT_READ | FM_PROT_WRITE | FM_PROT_EXECUTE
 		  | FM_PROT_DELETE;
 	return 0;
@@ -104,7 +144,16 @@ static struct fm_file *host_open(const char *path, ULONG mode) {
 		herr = FM_ERR_NOTFOUND;
 		return 0;
 	}
-	f = fopen(p, mode == FM_OPEN_READ ? "rb" : "w+b");
+	if (mode == FM_OPEN_WRITE && disk_fails()) {
+		if (fail_how == F_STOP)
+			machine_stops();
+		if (fail_how == F_ERROR || access(p, 0)) {
+			herr = FM_ERR_FULL;
+			return 0;
+		}
+	}
+	f = fopen(p, mode == FM_OPEN_READ ? "rb"
+		     : mode == FM_OPEN_CHANGE ? "r+b" : "w+b");
 	if (!f) {
 		herr = mode == FM_OPEN_READ ? FM_ERR_NOTFOUND : FM_ERR_IO;
 		return 0;
@@ -123,11 +172,40 @@ static LONG host_read(struct fm_file *f, void *buf, ULONG len) {
 static LONG host_write(struct fm_file *f, const void *buf, ULONG len) {
 	struct hfile *h = (struct hfile *)f;
 	fseek(h->f, 0, SEEK_CUR);
-	return fwrite(buf, 1, len, h->f) == len ? (LONG)len : FM_ERR_IO;
+	if (disk_fails()) {
+		if (fail_how == F_FULL) {
+			long at = ftell(h->f), end;
+			fseek(h->f, 0, SEEK_END);
+			end = ftell(h->f);
+			fseek(h->f, at, SEEK_SET);
+			if (at + (long)len <= end)
+				goto fits; // nothing grows
+			fwrite(buf, 1, (size_t)(end - at), h->f);
+			// (AmigaDOS uses up the last blocks before it says so)
+			fwrite((const char *)buf + (end - at), 1,
+			       (len - (size_t)(end - at)) * 2 / 5, h->f);
+			fflush(h->f);
+			return FM_ERR_FULL;
+		}
+		fwrite(buf, 1, len / 2, h->f);
+		if (fail_how == F_STOP)
+			machine_stops();
+		fflush(h->f);
+		return FM_ERR_IO;
+	}
+fits:
+	len = fwrite(buf, 1, len, h->f) == len ? len : (ULONG)FM_ERR_IO;
+	fflush(h->f);
+	return (LONG)len;
 }
 
 static int host_seek(struct fm_file *f, ULONG pos) {
 	struct hfile *h = (struct hfile *)f;
+	long end;
+	fseek(h->f, 0, SEEK_END);
+	end = ftell(h->f);
+	if ((long)pos > end) // as Seek() does
+		return FM_ERR_IO;
 	return fseek(h->f, (long)pos, SEEK_SET) ? FM_ERR_IO : 0;
 }
 
@@ -181,15 +259,28 @@ static int host_closedir(struct fm_file *f) {
 static int host_unlink(const char *path, int force) {
 	char p[1024];
 	(void)force;
-	if (!host_path(path, p) || remove(p))
+	if (!host_path(path, p) || access(p, 0))
 		return FM_ERR_NOTFOUND;
-	return 0;
+	if (fail_how != F_FULL && disk_fails()) {
+		if (fail_how == F_STOP)
+			machine_stops();
+		return FM_ERR_INUSE;
+	}
+	return remove(p) ? FM_ERR_INUSE : 0;
 }
 
 static int host_rename(const char *a, const char *b) {
-	(void)a;
-	(void)b;
-	return FM_ERR_NOTSUP;
+	char p[1024], q[1024];
+	if (!host_path(a, p) || !host_path(b, q) || access(p, 0))
+		return FM_ERR_NOTFOUND;
+	if (!access(q, 0))
+		return FM_ERR_EXISTS;
+	if (fail_how != F_FULL && disk_fails()) {
+		if (fail_how == F_STOP)
+			machine_stops();
+		return FM_ERR_IO;
+	}
+	return rename(p, q) ? FM_ERR_IO : 0;
 }
 
 static int host_mkdir(const char *path) {
@@ -206,6 +297,14 @@ static int host_set_prot(const char *path, ULONG m, ULONG s, ULONG c) {
 	(void)m;
 	(void)s;
 	(void)c;
+	return 0;
+}
+
+static int host_volinfo(const char *path, ULONG *free_kb, ULONG *total_kb) {
+	const char *f = getenv("FREE");
+	(void)path;
+	*free_kb = f ? (ULONG)atol(f) : 1000000;
+	*total_kb = 2000000;
 	return 0;
 }
 
@@ -228,6 +327,7 @@ static const struct fm_provider_ops host_ops = {
 	.rename = host_rename,
 	.mkdir = host_mkdir,
 	.set_prot = host_set_prot,
+	.volinfo = host_volinfo,
 };
 
 // ---- driver ---------------------------------------------------------------------
@@ -241,6 +341,13 @@ static const char *errname(int e) {
 	case FM_ERR_NOTSUP: return "NOTSUP";
 	case FM_ERR_BADARCHIVE: return "BADARCHIVE";
 	case FM_ERR_INUSE: return "INUSE";
+	case FM_ERR_PROT: return "PROT";
+	case FM_ERR_FULL: return "FULL";
+	case FM_ERR_ROOM: return "ROOM";
+	case FM_ERR_LONG: return "LONG";
+	case FM_ERR_CANCEL: return "CANCEL";
+	case FM_ERR_NOTEMPTY: return "NOTEMPTY";
+	case FM_ERR_XDEV: return "XDEV";
 	}
 	return "?";
 }
@@ -405,12 +512,14 @@ static void date_for(const char *name, struct fm_entry *e) {
 		       e->month, e->day, e->hour, e->minute, e->second & ~1);
 }
 
+static const struct fm_provider_ops *arc_ops; // of the archive given
+
 static void set_date(const char *loc, const char *rel) {
 	struct fm_entry e;
 	int r;
 
 	date_for(rel, &e);
-	r = fm_lha_ops.set_date(loc, &e);
+	r = arc_ops->set_date(loc, &e);
 	if (r) {
 		printf("SETDATE %s %s\n", rel, errname(r));
 		failures++;
@@ -450,11 +559,11 @@ static int pack_one(const char *arch, const char *src, const char *rel) {
 		return printf("no %s\n", src), failures++, 0;
 	note_for(rel, note);
 	printf("noted %s\t%s\n", rel, note);
-	fm_lha_ops.next_comment(note);
+	arc_ops->next_comment(note);
 	if (S_ISDIR(st.st_mode)) {
 		DIR *d;
 		struct dirent *de;
-		int r = fm_lha_ops.mkdir(loc);
+		int r = arc_ops->mkdir(loc);
 		if (r) {
 			printf("MKDIR %s %s\n", rel, errname(r));
 			failures++;
@@ -473,21 +582,21 @@ static int pack_one(const char *arch, const char *src, const char *rel) {
 	} else {
 		static UBYTE buf[70000];
 		FILE *in = fopen(src, "rb");
-		struct fm_file *f = fm_lha_ops.open(loc, FM_OPEN_WRITE);
+		struct fm_file *f = arc_ops->open(loc, FM_OPEN_WRITE);
 		size_t n, k = 1;
 		ULONG prot = prot_for(rel);
 		char pr[9];
 		int r;
 
 		if (!f) {
-			printf("OPENW %s %s\n", rel, errname(fm_lha_ops.error()));
+			printf("OPENW %s %s\n", rel, errname(arc_ops->error()));
 			failures++;
 			fclose(in);
 			return 0;
 		}
 		// Varying write sizes, like a copy of mixed buffer fills.
 		while ((n = fread(buf, 1, k, in)) > 0) {
-			if (fm_lha_ops.write(f, buf, (ULONG)n) != (LONG)n) {
+			if (arc_ops->write(f, buf, (ULONG)n) != (LONG)n) {
 				printf("WRITE %s failed\n", rel);
 				failures++;
 				break;
@@ -495,23 +604,112 @@ static int pack_one(const char *arch, const char *src, const char *rel) {
 			k = k * 7 % 9001 + 1;
 		}
 		fclose(in);
-		r = fm_lha_ops.close(f);
+		r = arc_ops->close(f);
 		if (r) {
 			printf("CLOSE %s %s\n", rel, errname(r));
 			failures++;
 		}
-		r = fm_lha_ops.set_prot(loc, FM_PROT_ALL, prot, ~prot);
+		r = arc_ops->set_prot(loc, FM_PROT_ALL, prot, ~prot);
 		prot_str(prot, pr);
 		printf("packed %s %s%s%s\n", rel, pr, r ? " SETPROT FAILED " : "", r ? errname(r) : "");
 		set_date(loc, rel);
 		if (cut_last) {
 			// A cancelled copy: the partial entry is removed and the
 			// next entry overwrites it.
-			r = fm_lha_ops.unlink(loc, 1);
+			r = arc_ops->unlink(loc, 1);
 			printf("cut %s %s\n", rel, r ? errname(r) : "ok");
 		}
 	}
 	return 0;
+}
+
+// ---- change --------------------------------------------------------------------
+
+static int cancelled;
+static int step(void *ctx, ULONG done, ULONG total) {
+	(void)ctx;
+	if (done > total && getenv("STEPS"))
+		printf("STEP %lu of %lu\n", (unsigned long)done,
+		       (unsigned long)total);
+	return 0;
+}
+
+static int put_file(const char *loc, const char *src, ULONG mode) {
+	static UBYTE buf[4096];
+	FILE *in = fopen(src, "rb");
+	struct fm_file *f;
+	size_t n;
+	int r = 0, c;
+
+	if (!in)
+		return FM_ERR_NOTFOUND;
+	f = arc_ops->open(loc, mode);
+	if (!f) {
+		fclose(in);
+		return arc_ops->error();
+	}
+	while (!r && (n = fread(buf, 1, sizeof(buf), in)) > 0) {
+		LONG w = arc_ops->write(f, buf, (ULONG)n);
+		if (w < 0)
+			r = (int)w;
+	}
+	fclose(in);
+	c = arc_ops->close(f);
+	return r ? r : c;
+}
+
+// One operation, as fm_ops would do it. 0 or FM_ERR_*.
+static int change(const char *arch, char *op) {
+	char loc[FM_MAX_PATH * 2], to[FM_MAX_PATH * 2];
+	char *a = strchr(op, ':'), *b;
+	struct fm_entry e;
+	ULONG prot;
+	int r;
+
+	if (!a)
+		return FM_ERR_NOTSUP;
+	*a++ = 0;
+	b = strchr(a, '=');
+	if (b)
+		*b++ = 0;
+	snprintf(loc, sizeof(loc), "%s/%s", arch, b && strcmp(op, "mv") ? b : a);
+	if (!strcmp(op, "add") || !strcmp(op, "replace") || !strcmp(op, "cut")) {
+		char note[FM_MAX_COMMENT];
+		note_for(b, note);
+		arc_ops->next_comment(note);
+		r = put_file(loc, a, op[0] == 'r' ? FM_OPEN_REPLACE : FM_OPEN_WRITE);
+		if (r)
+			return r;
+		if (op[0] == 'c')
+			return arc_ops->unlink(loc, 1);
+		prot = prot_for(b) | FM_PROT_DELETE;
+		r = arc_ops->set_prot(loc, FM_PROT_ALL, prot, ~prot);
+		date_for(b, &e);
+		return r ? r : arc_ops->set_date(loc, &e);
+	}
+	if (!strcmp(op, "other")) {
+		FILE *f = fopen(arch + 2, "ab");
+		fputc('!', f);
+		return fclose(f);
+	}
+	if (!strcmp(op, "mkdir"))
+		return arc_ops->mkdir(loc);
+	if (!strcmp(op, "del"))
+		return arc_ops->unlink(loc, 0);
+	if (!strcmp(op, "rm") || !strcmp(op, "force"))
+		return arc_ops->unlink_tree(loc, op[0] == 'f');
+	if (!strcmp(op, "mv")) {
+		snprintf(to, sizeof(to), "%s/%s", arch, b);
+		return arc_ops->rename(loc, to);
+	}
+	if (!strcmp(op, "stat")) {
+		r = arc_ops->stat(loc, &e);
+		printf("stat %s: %s %lu added %d\n", a, r ? errname(r)
+		       : e.is_dir ? "drawer" : "file", (unsigned long)e.size,
+		       arc_ops->added(loc));
+		return 0;
+	}
+	return FM_ERR_NOTSUP;
 }
 
 int main(int argc, char **argv) {
@@ -519,11 +717,18 @@ int main(int argc, char **argv) {
 
 	fm_provider_register(&host_ops);
 	fm_provider_register(&fm_lha_ops);
+	fm_provider_register(&fm_zip_ops);
 	if (argc < 3) {
 		fprintf(stderr, "usage: see host.c\n");
 		return 2;
 	}
 	snprintf(loc, sizeof(loc), "W:%s/", argv[2]);
+	arc_ops = fm_provider_for_path(loc);
+	if (getenv("FAIL")) {
+		const char *f = getenv("FAIL"), *h = strchr(f, ':');
+		fail_at_op = atol(f);
+		fail_how = !h ? F_ERROR : h[1] == 's' ? F_STOP : h[1] == 'f' ? F_FULL : F_ERROR;
+	}
 	if (!strcmp(argv[1], "list")) {
 		walk(loc, "", 0);
 	} else if (!strcmp(argv[1], "notes")) {
@@ -541,7 +746,7 @@ int main(int argc, char **argv) {
 		cut_last = !strcmp(argv[1], "packcut");
 		with_notes = strcmp(argv[1], "packplain") != 0;
 		snprintf(arch, sizeof(arch), "W:%s", argv[2]);
-		r = fm_lha_ops.mkdir(loc); // the archive itself
+		r = arc_ops->mkdir(loc); // the archive itself
 		if (r) {
 			printf("create %s: %s\n", arch, errname(r));
 			return 1;
@@ -550,15 +755,41 @@ int main(int argc, char **argv) {
 			const char *base = strrchr(argv[i], '/');
 			pack_one(arch, argv[i], base ? base + 1 : argv[i]);
 		}
-		r = fm_lha_ops.flush(loc);
+		r = arc_ops->flush(loc, 0, 0, 0);
 		if (r) {
 			printf("flush %s\n", errname(r));
 			failures++;
 		}
+	} else if (!strcmp(argv[1], "change")) {
+		char arch[FM_MAX_PATH * 2];
+		int i, r = 0, f;
+		snprintf(arch, sizeof(arch), "W:%s", argv[2]);
+		if (!arc_ops->flush)
+			return printf("not an archive\n"), 1;
+		for (i = 3; i < argc && !r; i++) {
+			char op[2048];
+			if (!strcmp(argv[i], "cancel")) {
+				r = FM_ERR_CANCEL;
+				cancelled = 1;
+				break;
+			}
+			snprintf(op, sizeof(op), "%s", argv[i]);
+			r = change(arch, op);
+			if (r)
+				printf("%s: %s\n", argv[i], errname(r));
+		}
+		f = arc_ops->flush(loc, r, step, 0);
+		if (f)
+			printf("flush: %s\n", errname(f));
+		if ((r && !cancelled) || (f && !cancelled))
+			failures++;
+		printf("disk changes: %ld\n", disk_ops);
 	} else {
 		fprintf(stderr, "bad command\n");
 		return 2;
 	}
+	arc_ops->flush(loc, 0, 0, 0); // (it was only looked at)
+	fm_provider_idle();
 	if (mem_live) {
 		printf("LEAK: %ld bytes of decoder/encoder memory\n", mem_live);
 		failures++;

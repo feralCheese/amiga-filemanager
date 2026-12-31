@@ -8,6 +8,7 @@
 #include "fm_dialog.h"
 #include "fm_provider.h"
 #include "fm_ops.h"
+#include "fm_arc.h"
 #include "fm_name.h"
 #include "fm_volume.h"
 
@@ -60,7 +61,9 @@ int fm_dialog_no_memory(void) {
 }
 
 static struct Window *open_window(struct NewWindow *nw) {
-	struct Window *w = OpenWindow(nw);
+	struct Window *w;
+	fm_arc_let_go();
+	w = OpenWindow(nw);
 	fm_sys_sample(); // task 7.3: chip with the dialog open
 	if (!w)
 		no_memory = 1;
@@ -356,6 +359,7 @@ int fm_confirm(struct Window *parent, const char *line1, const char *line2,
 	struct Window *w;
 	int answer = -1;
 
+	fm_arc_let_go();
 	font_metrics();
 	body2.TopEdge = (WORD)(4 + rh);
 	if (line2)

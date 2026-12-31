@@ -1,0 +1,36 @@
+w 40
+i 400
+k A-l
+n 60 bs
+t CARD:z/X.zip/one
+k ret
+i 600
+k A-a
+w 5
+k A-d
+q 900
+k L-v
+i 1500
+s
+k A-n
+w 15
+n 14 bs
+t new
+k ret
+i 1500
+s
+k A-a
+w 5
+k A-a
+w 5
+k A-c
+i 200
+k A-l
+n 60 bs
+t CARD:f/X.lha
+k ret
+i 600
+k A-v
+i 900
+s
+k A-q

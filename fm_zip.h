@@ -13,10 +13,10 @@
 // (fm_inflate; one deflated entry open at a time) and checked against their
 // CRC-32 and size when the last byte has been read.
 //
-// Writing (6.3) creates NEW archives only: copying into "X.zip/..." while
-// X.zip does not exist starts a write session (one at a time), entries are
-// deflated with fm_deflate, and the provider's flush() writes the central
-// directory. Existing archives are never modified (FM_ERR_NOTSUP).
+// Writing: copying into "X.zip/..." makes X.zip, or adds to it; entries can be
+// deleted, renamed and replaced (fm_arc, one archive at a time). Entries are
+// deflated with fm_deflate; the provider's flush() writes the central
+// directory.
 #pragma once
 
 #include "fm_provider.h"

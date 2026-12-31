@@ -1309,11 +1309,15 @@ static int icon_rename(const char *from, const char *to) {
 // Copy or move for a drop from another window (Windows rules): Shift
 // moves, Ctrl copies, otherwise the same volume moves and another volume
 // copies.
+// Inside an archive is a volume of its own (change changing-archives), so that
+// a plain drop never takes something out of one.
 static int decide_move(UWORD qual, const char *src, const char *dest) {
 	if (qual & (IEQUALIFIER_LSHIFT | IEQUALIFIER_RSHIFT))
 		return 1;
 	if (qual & IEQUALIFIER_CONTROL)
 		return 0;
+	if (fm_op_in_archive(src) || fm_op_in_archive(dest))
+		return fm_op_same_archive(src, dest);
 	return fm_wb_same_volume(src, dest);
 }
 
@@ -1470,6 +1474,49 @@ static void snap(struct fm_progress *pr, ULONG k) {
 		pr->update(pr);
 }
 
+#if FM_SELFTEST == 4
+volatile int fm_selftest_idle; // the main loop waits for input
+#endif
+
+// The end of a command that changed something: complete the archives in it.
+// done: what the command did; safe: the same before the first change that an
+// archive has to be written anew for. Returns the error to report.
+static int finish_op(int err, struct fm_progress *pr, ULONG *done, ULONG safe) {
+	if (fm_op_archives()) {
+		fm_find_stop(); // nothing may have the old one open
+		fm_pane_let_go();
+	}
+	if (!err && !cmd_disk_same())
+		err = FM_ERR_DISK;
+	err = fm_op_flush(err, pr);
+	if (pr->held)
+		*done = safe;
+	*done -= pr->undone < *done ? pr->undone : *done;
+	return err;
+}
+
+// The same for one that shows no progress window unless it takes long.
+static int finish_one(int err) {
+	struct fm_progress pr;
+	ULONG done = 1;
+	int own = fm_op_archives() == 2;
+	if (own) {
+		busy(1);
+		fm_progress_begin(&pr, win, "Changing the archive", 0, 0);
+	} else {
+		memset(&pr, 0, sizeof(pr));
+	}
+	if (own)
+		fm_progress_totals(&pr, 1, 0);
+	err = finish_op(err, &pr, &done, 0);
+	if (own) {
+		fm_progress_end(&pr);
+		busy(0);
+		drain_main_input();
+	}
+	return err;
+}
+
 static void run_batch(int move, const char *dest_dir, const char *title,
 		      const char *verb, const char *created) {
 	USES(leaf);
@@ -1479,8 +1526,8 @@ static void run_batch(int move, const char *dest_dir, const char *title,
 	int backward = move && !tsrc[0] && !slist;
 	ULONG idx = backward ? fm_pane_count() : 0, done = 0, k = 0;
 	ULONG total = src_count(), items, bytes;
-	ULONG skipped = 0, paired = 0;
-	int err = 0, ferr, r, skip_err = 0;
+	ULONG skipped = 0, paired = 0, safe = 0;
+	int err = 0, r, skip_err = 0;
 	ULONG to_disk = fm_tree_path_id(dest_dir);
 
 	busy(1);
@@ -1491,7 +1538,7 @@ static void run_batch(int move, const char *dest_dir, const char *title,
 	if (count_sources(&pr, &items, &bytes))
 		err = FM_ERR_CANCEL;
 	else
-		fm_progress_totals(&pr, items, bytes);
+		fm_progress_totals(&pr, items, pr.bytes_sum = bytes);
 	while (!err && (r = src_next(&idx, &e, src, move)) != 0) {
 		ULONG fk = backward ? total - 1 - k : k; // counting order
 		k++;
@@ -1513,6 +1560,8 @@ static void run_batch(int move, const char *dest_dir, const char *title,
 			err = FM_ERR_DISK;
 			break;
 		}
+		if (!pr.held)
+			safe = done;
 		err = move ? fm_op_move(src, dst, &pr) : fm_op_copy(src, dst, &pr);
 		if (err == FM_ERR_EXISTS) { // onto itself: nothing to do
 			skipped++;
@@ -1548,9 +1597,7 @@ static void run_batch(int move, const char *dest_dir, const char *title,
 	}
 	bcnt_free();
 	fm_op_names_reset();
-	ferr = fm_op_flush(dest_dir);
-	if (!err)
-		err = ferr;
+	err = finish_op(err, &pr, &done, safe);
 	if (created && !done)
 		fm_op_delete(created, 1, 0);
 	fm_progress_end(&pr);
@@ -1584,6 +1631,7 @@ static void run_delete(void) {
 	struct fm_entry e;
 	ULONG idx = tsrc[0] ? 0 : fm_pane_count(), done = 0, skipped = 0, k = 0;
 	ULONG total = src_count(), paired = 0;
+	ULONG safe = 0;
 	int err = 0, n, r;
 
 	n = (fm_bat(line, sizeof(line)), fm_bs("Delete "));
@@ -1625,6 +1673,8 @@ static void run_delete(void) {
 			snap(&pr, fk);
 			continue;
 		}
+		if (!pr.held)
+			safe = done;
 		err = fm_op_delete(path, 0, &pr);
 		if (err == FM_ERR_PROT) {
 			n = (fm_bat(line, sizeof(line)), fm_bs("'"));
@@ -1656,6 +1706,7 @@ static void run_delete(void) {
 		snap(&pr, fk);
 	}
 	bcnt_free();
+	err = finish_op(err, &pr, &done, safe);
 	fm_progress_end(&pr);
 	busy(0);
 	drain_main_input();
@@ -1701,6 +1752,17 @@ static int name_too_long(const char *dir, const char *name, int with_icon) {
 	return 1;
 }
 
+// Would an archive take the name? (On a disk AmigaDOS decides.)
+static int name_for_archive(const char *dir, const char *name) {
+	for (; fm_op_in_archive(dir) && *name; name++)
+		if (*name == '/' || *name == ':') {
+			(fm_bat(op_msg, sizeof(op_msg)),
+			 fm_bs("A name cannot have / or : in it"));
+			return 0;
+		}
+	return 1;
+}
+
 static void cmd_rename(void) {
 	USES(leaf);
 	char *const from = leaf[0], *const to = leaf[1];
@@ -1737,7 +1799,7 @@ static void cmd_rename(void) {
 			break;
 	memcpy(to, from, (unsigned long)cut);
 	to[cut] = 0;
-	if (name_too_long(to, name, has_icon(from)))
+	if (name_too_long(to, name, has_icon(from)) || !name_for_archive(to, name))
 		return;
 	if ((err = fm_path_join(to, to, name)) != 0) {
 		say_error("Rename", err);
@@ -1748,6 +1810,7 @@ static void cmd_rename(void) {
 		// the icon could not follow (e.g. one of the new name is there):
 		// the object goes back, so the pair stays together (icon-pairs)
 		fm_op_rename(to, from);
+	err = finish_one(err);
 	report("Renamed", err ? 0 : 1, 1, err, 0);
 	after_op();
 }
@@ -1762,13 +1825,15 @@ static void cmd_newdir(void) {
 	if (!fm_ask_string(win, "New Drawer", "Name of the new drawer:", name,
 			   FM_MAX_NAME) || !cmd_resync())
 		return;
-	if (name_too_long(dest_dir(), name, 0))
+	if (name_too_long(dest_dir(), name, 0)
+	    || !name_for_archive(dest_dir(), name))
 		return;
 	if ((err = fm_path_join(path, dest_dir(), name)) != 0) {
 		say_error("New Drawer", err);
 		return;
 	}
 	err = cmd_disk_same() ? fm_op_mkdir(path) : FM_ERR_DISK;
+	err = finish_one(err);
 	report("Created", err ? 0 : 1, 1, err, 0);
 	after_op();
 }
@@ -1925,7 +1990,7 @@ static void cmd_paste(void) {
 	struct fm_clip_head h;
 	struct fm_clip_entry ce;
 	struct fm_progress pr;
-	ULONG i, done = 0, skipped = 0, paired = 0;
+	ULONG i, done = 0, skipped = 0, paired = 0, safe = 0;
 	int err = fm_clip_read_begin(&h), skip_err = 0;
 
 	if (err) {
@@ -1981,7 +2046,7 @@ static void cmd_paste(void) {
 		if (!err && fm_clip_read_begin(&h))
 			err = FM_ERR_IO;
 		if (!err)
-			fm_progress_totals(&pr, items, bytes);
+			fm_progress_totals(&pr, items, pr.bytes_sum = bytes);
 	}
 	for (i = 0; i < h.count && !err; i++) {
 		int r;
@@ -2004,6 +2069,8 @@ static void cmd_paste(void) {
 			snap(&pr, i);
 			continue;
 		}
+		if (!pr.held)
+			safe = done;
 		r = h.op == FM_CLIP_CUT ? fm_op_move(src, dst, &pr)
 					: fm_op_copy(src, dst, &pr);
 		if (r == FM_SKIPPED) { // counted in pr.skipped; its icon
@@ -2042,11 +2109,9 @@ static void cmd_paste(void) {
 	clip_names = 0;
 	fm_op_names_reset();
 	fm_clip_read_end();
-	{
-		int ferr = fm_op_flush(to); // archives: write the index
-		if (!err)
-			err = ferr;
-	}
+	if (!err && !disk_same(h.disk, from)) // (it may be deleted from now)
+		err = FM_ERR_DISK;
+	err = finish_op(err, &pr, &done, safe);
 	fm_progress_end(&pr);
 	busy(0);
 	drain_main_input();
@@ -4475,8 +4540,7 @@ static int tree_menu_on(UWORD node, WORD mx, WORD my) {
 			ADD(FM_CMD_RENAME);
 			ADD(FM_CMD_DELETE);
 		}
-		if (kind != 3)
-			ADD(FM_CMD_NEWDIR);
+		ADD(FM_CMD_NEWDIR);
 		if (tc[n - 1] != FM_CMD_NONE)
 			ADD(FM_CMD_NONE);
 		if (native && kind != 3) {
@@ -5256,6 +5320,8 @@ int fm_ui_run(void) {
 	while (!quit) {
 		struct IntuiMessage *msg;
 		fm_sys_sample(); // task 7.3: chip low-water mark
+		fm_op_flush(FM_ERR_CANCEL, 0); // (commands have done that:
+		                               // an archive only looked at)
 		fm_provider_idle(); // the last command is over
 		// While a listing streams in, poll for input between batches of
 		// entries instead of sleeping, so the window stays usable.
@@ -5264,10 +5330,17 @@ int fm_ui_run(void) {
 		if (!fm_pane_loading() && !fm_find_active()
 		    && !fm_pane_icons_pending()
 		    && win->UserPort->mp_MsgList.lh_TailPred
-		       == (struct Node *)&win->UserPort->mp_MsgList)
+		       == (struct Node *)&win->UserPort->mp_MsgList) {
+#if FM_SELFTEST == 4
+			fm_selftest_idle = 1;
+#endif
 			Wait((1UL << win->UserPort->mp_SigBit) | fm_ipc_sigmask()
 			     | fm_wb_sigmask() | fm_volwatch_sigmask()
 			     | fm_notify_sigmask());
+#if FM_SELFTEST == 4
+			fm_selftest_idle = 0;
+#endif
+		}
 		if (fm_volwatch_due() || (vol_pending && !dragging && !banding
 					  && !splitting))
 			volume_check();

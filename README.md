@@ -72,9 +72,24 @@ emulator.
   - LHA: every LHA method (lh0 to lh7 and lhx) and LArc's lzs, lz5 and
     lz4.
 
-  You can extract from archives and create new ones ("Create ZIP...",
-  "Create LHA..."). Unpacking a ZIP needs 33K of free memory in one piece,
-  and creating one 16K, but only while it runs.
+  You can extract from archives, create new ones ("Create ZIP...",
+  "Create LHA..."), and change existing ones like a drawer: Paste, drag and
+  drop, New Drawer, Delete, Rename and Replace.
+  - Adding leaves what is in the archive untouched and needs no extra room.
+  - Deleting, renaming and replacing write a second archive, which then takes
+    the first one's place. The disk needs room for it. If there is none, the
+    command is refused and says how much is needed.
+  - Dragging into or out of an archive copies. Hold Shift to move.
+  - If the Amiga is switched off while something is added to a ZIP, other
+    programs may not open it. File Manager does, and the next file you add
+    repairs it. If it is switched off while a second archive is written, a
+    file `FileManager.tmp0` may be left over: delete it. Only if the archive
+    itself is missing, that file is the complete archive: rename it.
+  - Comments and protection bits in archives cannot be changed yet, nor can
+    encrypted, multi-disk and ZIP64 archives.
+
+  Unpacking a ZIP needs 33K of free memory in one piece, and adding to one
+  16K. An LHA archive needs up to 42K. All of it only while the command runs.
 - **Long names:** names of up to 106 characters work in full, on disks that
   take them (such as `DOS\7`) and in archives, and so do paths of up to 255
   characters. A name that is too long for the destination disk is shortened

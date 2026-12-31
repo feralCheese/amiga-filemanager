@@ -7,8 +7,8 @@
 // attributes. Entry data follows a "PK\3\4" local header (30 bytes + name
 // + extra) at the offset the central record gives. All fields little-endian.
 // ZIP64, multi-disk and encrypted archives are refused (FM_ERR_NOTSUP).
-// Reading: listing, stat, open/read below; writing new archives: the
-// "writing a new archive" section.
+// Reading: listing, stat, open/read below; new archives and changes to
+// existing ones: the "writing" section and fm_arc.
 #include "support/gcc8_c_support.h"
 #include "fm_str.h"
 #include "fm_zip.h"
@@ -16,6 +16,7 @@
 #include "fm_crc.h"
 #include "fm_deflate.h"
 #include "fm_sys.h"
+#include "fm_arc.h"
 
 #include <exec/types.h>
 
@@ -54,7 +55,6 @@ struct zdir {
 	UWORD left;      // central records not yet read
 	UWORD plen;      // length of prefix
 	UWORD nseen;
-	UBYTE used;
 	char  prefix[FM_MAX_PATH]; // directory inside the archive, "" or "a/b/"
 	ULONG seen[ZSEEN];         // hashes of directory names already listed
 };
@@ -66,12 +66,14 @@ struct zfile {
 	ULONG out;   // bytes delivered so far
 	ULONG usize; // expected uncompressed size
 	ULONG crc, want_crc;
-	UBYTE used, inflating;
+	UBYTE inflating;
 };
 
-static struct zdir zdirs[FM_ZIP_MAX_DIRS];
-static struct zfile zfiles[FM_ZIP_MAX_FILES];
+// Listings and entries take their memory while they are open: 1K and 0.5K
+// each (change changing-archives).
+static UBYTE ndirs, nfiles;
 static struct zsrc stat_src;  // stat() scans with its own window
+static struct zsrc osrc;      // the archive being changed, as it was
 static struct zent ztmp;      // scratch record (stack is only ~4K)
 static int last_err;
 
@@ -126,29 +128,11 @@ static int split(const char *path, char *arch, const char **rel) {
 	return 0;
 }
 
-static int same_ci(const char *a, const char *b) {
-	while (*a && lower(*a) == lower(*b)) {
-		a++;
-		b++;
-	}
-	return *a == 0 && *b == 0;
-}
-
-static int prefix_ci(const char *s, const char *p, int n) {
-	int i;
-	for (i = 0; i < n; i++)
-		if (lower(s[i]) != lower(p[i]))
-			return 0;
-	return 1;
-}
-
-static ULONG name_hash(const char *s, int n) {
-	ULONG h = 2166136261UL; // FNV-1a, case-insensitive
-	int i;
-	for (i = 0; i < n; i++)
-		h = (h ^ (ULONG)lower((UBYTE)s[i])) * 16777619UL;
-	return h;
-}
+#define same_ci fm_arc_same_ci
+#define prefix_ci fm_arc_prefix_ci
+#define name_hash fm_arc_hash
+#define rel_len fm_arc_len
+#define ws fm_arc
 
 // ---- archive reader -------------------------------------------------------------
 
@@ -260,10 +244,16 @@ static LONG src_read(struct zsrc *s, ULONG off, UBYTE *dst, ULONG n) {
 	return (LONG)k;
 }
 
+// The end of an archive, as find_eocd() found it last.
+static struct {
+	ULONG at, cd, cdsize;
+	UWORD count, note; // entries; length of the archive's comment
+} zend;
+
 // Find the EOCD record, scanning back from the end (the comment after it
-// may be up to 65535 bytes). Gives the central directory offset and the
-// number of records.
-static int find_eocd(struct zsrc *s, ULONG *cd_off, UWORD *count) {
+// may be up to 65535 bytes), and fill zend. If there is none, the machine may
+// have stopped while entries were added: the old one is further back then.
+static int find_eocd(struct zsrc *s) {
 	ULONG lowest, start, end = s->size;
 	UBYTE h[22];
 	int r, i;
@@ -285,27 +275,40 @@ static int find_eocd(struct zsrc *s, ULONG *cd_off, UWORD *count) {
 			r = src_get(s, pos, h, 22);
 			if (r)
 				return r;
-			if (pos + 22 + rd16(h + 20) > s->size) { // not it
-				r = src_fill(s, start);
-				if (r)
-					return r;
-				continue;
-			}
-			if (rd16(h + 4) || rd16(h + 6))
-				return FM_ERR_NOTSUP; // multi-disk
 			n = rd16(h + 10);
 			cdsize = rd32(h + 12);
 			cd = rd32(h + 16);
-			if (n == 0xFFFF || cd == 0xFFFFFFFFUL)
-				return FM_ERR_NOTSUP; // ZIP64
-			if (cd > pos || cdsize > pos - cd)
-				return FM_ERR_BADARCHIVE;
-			*cd_off = cd;
-			*count = (UWORD)n;
-			return 0;
+			if (pos + 22 + rd16(h + 20) <= s->size) {
+				UBYTE c[4];
+				if (rd16(h + 4) || rd16(h + 6))
+					return FM_ERR_NOTSUP; // multi-disk
+				if (n == 0xFFFF || cd == 0xFFFFFFFFUL)
+					return FM_ERR_NOTSUP; // ZIP64
+				if (cd > pos || cdsize > pos - cd) {
+					if (!lowest || end > lowest + 65536UL)
+						return FM_ERR_BADARCHIVE;
+				} else if (!n || (!src_get(s, cd, c, 4)
+						  && rd32(c) == SIG_CENTRAL)) {
+					zend.at = pos;
+					zend.cd = cd;
+					zend.cdsize = cdsize;
+					zend.count = (UWORD)n;
+					zend.note = (UWORD)rd16(h + 20);
+					return 0;
+				}
+			}
+			r = src_fill(s, start); // not it
+			if (r)
+				return r;
 		}
-		if (start == lowest)
+		if (start == 0)
 			return FM_ERR_BADARCHIVE; // no EOCD: not a ZIP file
+		if (start == lowest) {
+			UBYTE c[4]; // does it begin like one?
+			if (src_get(s, 0, c, 4) || rd32(c) != SIG_LOCAL)
+				return FM_ERR_BADARCHIVE;
+			lowest = 0;
+		}
 		end = start + 3; // overlap: a signature may straddle windows
 	}
 }
@@ -427,71 +430,69 @@ static void fill(struct fm_entry *e, const struct zent *z, const char *nm,
 
 // Scan the whole central directory of s for rel ("a/b" or "a/b/").
 // Returns 1 = file (z filled), 2 = directory, 0 = not there, <0 = error.
+// Of names that differ only in case, the one spelled like rel is taken.
 static int find_entry(struct zsrc *s, const char *rel, struct zent *z) {
-	ULONG off;
+	ULONG off, here, other = FM_ARC_NONE;
 	UWORD left;
-	int rlen = (int)strlen(rel), r;
+	int rlen = rel_len(rel), r, i;
 
-	while (rlen > 0 && rel[rlen - 1] == '/')
-		rlen--;
-	r = find_eocd(s, &off, &left);
+	r = find_eocd(s);
 	if (r)
 		return r;
-	while (left--) {
+	off = zend.cd;
+	for (left = zend.count; left; left--) {
+		here = off;
 		r = read_central(s, &off, z);
 		if (r)
 			return r;
 		if (!prefix_ci(z->name, rel, rlen))
 			continue;
-		if (z->name[rlen] == 0)
-			return attr_dir(z) ? 2 : 1;
 		if (z->name[rlen] == '/') {
 			if (z->name[rlen + 1])
 				znote[0] = 0; // (a/b/c's)
 			return 2; // explicit "a/b/" or implied by "a/b/c"
 		}
+		if (z->name[rlen])
+			continue;
+		if (attr_dir(z))
+			return 2;
+		for (i = 0; i < rlen && z->name[i] == rel[i]; i++)
+			;
+		if (i == rlen)
+			return 1;
+		if (other == FM_ARC_NONE)
+			other = here;
 	}
-	return 0;
+	if (other == FM_ARC_NONE)
+		return 0;
+	r = read_central(s, &other, z);
+	return r ? r : 1;
 }
 
-// ---- writing a new archive (6.3) ------------------------------------------------
+// ---- writing ----------------------------------------------------------------------
 //
-// An archive is created by the first write (open for writing / mkdir) into
-// "X.zip/..." while X.zip does not exist yet; existing archives are never
-// modified. Each entry is written as a local header with placeholder sizes,
-// then its data (deflated, or nothing for a directory); close() patches the
-// header. Protection bits travel in a private local extra field ("FM", the
-// Amiga protection word, positive logic) so set_prot() after the copy can
-// change them; the entry's comment, if it has one, follows them there until
-// the central directory, where it belongs, is written. flush() walks the local headers once and appends the central
-// directory (host Amiga, protection in the high word of the external
-// attributes - Info-ZIP's convention, read back by prot_of()) and the EOCD.
-// One archive is written at a time; its own listing waits for flush().
+// See fm_arc for how an archive is made and changed. Each new entry is
+// written as a local header with placeholder sizes, then its data (deflated,
+// or nothing for a directory); close() patches the header. Protection bits
+// travel in a private local extra field ("FM", the Amiga protection word,
+// positive logic) so set_prot() after the copy can change them; the entry's
+// comment, if it has one, follows them there until the central directory,
+// where it belongs, is written. That is done at the end: first the records
+// of old entries, as they were, then one for each new entry (host Amiga,
+// protection in the high word of the external attributes - Info-ZIP's
+// convention, read back by prot_of()), and the EOCD.
+//
+// New entries of an existing archive go behind its end. The old directory
+// stays in the file, unused.
 
-#define ZIDX 256          // entries indexed for stat/set_prot/unlink
-#define NOPOS 0xFFFFFFFFUL
 #define EXTRA_FM 0x4D46   // "FM" little-endian
 #define LOCAL_EXTRA 8     // ID, size, protection [, comment]
-
-static struct {
-	UBYTE active, writing;
-	int failed;           // FM_ERR_* of a write that failed
-	char arch[FM_MAX_PATH];
-	const struct fm_provider_ops *u;
-	struct fm_file *f;
-	ULONG fpos;           // position of the archive file handle
-	ULONG pos;            // end of the last complete entry
-	ULONG high;           // highest byte written so far
-	ULONG last, prev;     // local header of the last entry (NOPOS: none)
-	UWORD count, nidx;
-	UWORD time, date;     // DOS date/time of an entry until set_date()
-	ULONG crc, usize, csize, data; // the entry being written
-	ULONG cur_hash;                // its name hash, indexed on close
-	ULONG idx_hash[ZIDX], idx_off[ZIDX];
-} ws;
+#define EXTRA_UNAME 0x7075 // the name again in Unicode (Info-ZIP)
 
 static UBYTE whdr[46 + FM_MAX_PATH + LOCAL_EXTRA + FM_MAX_COMMENT]; // header scratch
 static char next_note[FM_MAX_COMMENT]; // see zip_next_comment()
+static ULONG old_at, old_cd, old_cdsize; // the old archive's end (see zend)
+static UWORD old_note;
 
 static void wr16(UBYTE *p, ULONG v) {
 	p[0] = (UBYTE)v;
@@ -503,55 +504,11 @@ static void wr32(UBYTE *p, ULONG v) {
 	wr16(p + 2, v >> 16);
 }
 
-static int ws_seek(ULONG off) {
-	if (off != ws.fpos) {
-		int r = ws.u->seek(ws.f, off);
-		if (r)
-			return r;
-		ws.fpos = off;
-	}
-	return 0;
-}
-
-static int ws_put(ULONG off, const UBYTE *buf, ULONG n) {
-	LONG w;
-	int r = ws_seek(off);
-	if (r)
-		return r;
-	w = ws.u->write(ws.f, buf, n);
-	if (w < 0)
-		return (int)w;
-	ws.fpos += n;
-	if (ws.fpos > ws.high)
-		ws.high = ws.fpos;
-	return 0;
-}
-
-static int ws_get(ULONG off, UBYTE *buf, ULONG n) {
-	LONG got;
-	int r = ws_seek(off);
-	if (r)
-		return r;
-	got = ws.u->read(ws.f, buf, n);
-	if (got < 0)
-		return (int)got;
-	ws.fpos += (ULONG)got;
-	return got == (LONG)n ? 0 : FM_ERR_BADARCHIVE;
-}
-
-// Length of rel without trailing '/'.
-static int rel_len(const char *rel) {
-	int n = (int)strlen(rel);
-	while (n > 0 && rel[n - 1] == '/')
-		n--;
-	return n;
-}
-
-// Read the local header at off into *z (host Amiga, protection from our
-// extra field) and give the offset of the next one.
-static int ws_entry(ULONG off, struct zent *z, ULONG *next) {
+// Read the local header at off of the file being written into *z (host
+// Amiga, protection from our extra field).
+static int ws_entry(ULONG off, struct zent *z) {
 	ULONG nl, xl, n;
-	int r = ws_get(off, whdr, 30);
+	int r = fm_arc_get(off, whdr, 30);
 
 	if (r)
 		return r;
@@ -570,112 +527,41 @@ static int ws_entry(ULONG off, struct zent *z, ULONG *next) {
 	z->host = 1;
 	z->ext = (ULONG)RWED << 16;
 	n = nl < FM_MAX_PATH - 1 ? nl : FM_MAX_PATH - 1;
-	r = ws_get(off + 30, (UBYTE *)z->name, n);
+	r = fm_arc_get(off + 30, (UBYTE *)z->name, n);
 	if (r)
 		return r;
 	z->name[n] = 0;
 	znote[0] = 0;
 	if (xl >= LOCAL_EXTRA) {
-		r = ws_get(off + 30 + nl, whdr, LOCAL_EXTRA);
+		r = fm_arc_get(off + 30 + nl, whdr, LOCAL_EXTRA);
 		if (r)
 			return r;
 		if (rd16(whdr) == EXTRA_FM) {
 			ULONG cl = rd16(whdr + 2) - 4;
 			z->ext = rd32(whdr + 4) << 16;
 			if (cl && cl < FM_MAX_COMMENT) {
-				r = ws_get(off + 30 + nl + LOCAL_EXTRA,
-					   (UBYTE *)znote, cl);
+				r = fm_arc_get(off + 30 + nl + LOCAL_EXTRA,
+					       (UBYTE *)znote, cl);
 				if (r)
 					return r;
 				znote[cl] = 0;
 			}
 		}
 	}
-	*next = off + 30 + nl + xl + z->csize;
-	return 0;
-}
-
-// Local header offset of rel in the archive being written, or NOPOS.
-static ULONG ws_find(const char *rel) {
-	int n = rel_len(rel), i;
-	ULONG h = name_hash(rel, n), off, next;
-
-	for (i = 0; i < ws.nidx; i++) {
-		if (ws.idx_hash[i] != h)
-			continue;
-		if (ws_entry(ws.idx_off[i], &ztmp, &next) == 0
-		    && rel_len(ztmp.name) == n && prefix_ci(ztmp.name, rel, n))
-			return ws.idx_off[i];
-	}
-	if (ws.count <= ZIDX)
-		return NOPOS;
-	// More entries than the index holds: walk the ones past it.
-	off = ws.idx_off[ZIDX - 1];
-	if (ws_entry(off, &ztmp, &off))
-		return NOPOS;
-	for (i = ZIDX; i < ws.count; i++) {
-		ULONG here = off;
-		if (ws_entry(here, &ztmp, &off))
-			return NOPOS;
-		if (rel_len(ztmp.name) == n && prefix_ci(ztmp.name, rel, n))
-			return here;
-	}
-	return NOPOS;
-}
-
-// Start writing arch, or continue the session already writing it.
-static int ws_begin(const char *arch) {
-	struct fm_entry e;
-	const struct fm_provider_ops *u;
-
-	if (ws.active)
-		return same_ci(ws.arch, arch) ? 0 : FM_ERR_INUSE;
-	u = fm_provider_for_path(arch);
-	if (!u || u == &fm_zip_ops || !u->seek)
-		return FM_ERR_NOTSUP;
-	if (u->stat(arch, &e) == 0)
-		return FM_ERR_NOTSUP; // existing archives are not modified
-	if (!fm_deflate_init()) // before there is an archive to leave behind
-		return FM_ERR_NOMEM;
-	ws.f = u->open(arch, FM_OPEN_WRITE);
-	if (!ws.f) {
-		fm_deflate_release();
-		return u->error ? u->error() : FM_ERR_IO;
-	}
-	ws.u = u;
-	memcpy(ws.arch, arch, FM_MAX_PATH);
-	ws.fpos = ws.pos = ws.high = 0;
-	ws.last = ws.prev = NOPOS;
-	ws.count = ws.nidx = 0;
-	ws.writing = 0;
-	ws.failed = 0;
-	fm_sys_now(&e);
-	{
-		ULONG t = fm_dos_stamp(&e);
-		ws.date = (UWORD)(t >> 16);
-		ws.time = (UWORD)t;
-	}
-	ws.active = 1;
-	memcpy(claim_path, arch, FM_MAX_PATH); // it is a file now
-	claim_ok = 1;
 	return 0;
 }
 
 // Write a local header for name (nlen bytes) at off, with the announced
 // comment, which is used up. Returns the header's length or FM_ERR_*.
 static LONG ws_local(ULONG off, const char *name, int nlen, UWORD method,
-		     ULONG crc, ULONG csize, ULONG usize, ULONG prot) {
+		     ULONG prot) {
 	ULONG cl = strlen(next_note), len = 30 + (ULONG)nlen + LOCAL_EXTRA + cl;
 	int r;
+	memset(whdr, 0, 30);
 	wr32(whdr, SIG_LOCAL);
 	wr16(whdr + 4, 20);     // version needed: deflate
-	wr16(whdr + 6, 0);      // flags
 	wr16(whdr + 8, method);
-	wr16(whdr + 10, ws.time);
-	wr16(whdr + 12, ws.date);
-	wr32(whdr + 14, crc);
-	wr32(whdr + 18, csize);
-	wr32(whdr + 22, usize);
+	wr32(whdr + 10, ws.dostime);
 	wr16(whdr + 26, (ULONG)nlen);
 	wr16(whdr + 28, LOCAL_EXTRA + cl);
 	memcpy(whdr + 30, name, (unsigned long)nlen);
@@ -684,15 +570,8 @@ static LONG ws_local(ULONG off, const char *name, int nlen, UWORD method,
 	wr32(whdr + 34 + nlen, prot & FM_PROT_ALL);
 	memcpy(whdr + 38 + nlen, next_note, cl);
 	next_note[0] = 0;
-	r = ws_put(off, whdr, len);
+	r = fm_arc_put(off, whdr, len);
 	return r ? r : (LONG)len;
-}
-
-static void ws_index(const char *rel, ULONG off) {
-	if (ws.nidx < ZIDX) {
-		ws.idx_hash[ws.nidx] = name_hash(rel, rel_len(rel));
-		ws.idx_off[ws.nidx++] = off;
-	}
 }
 
 // Name in the archive: rel without trailing '/', plus '/' for a directory.
@@ -707,50 +586,515 @@ static int ws_name(const char *rel, int dir, char *out) {
 	return n;
 }
 
+// ---- what fm_arc asks for
+
+static int arc_scan(void) {
+	ULONG off, here;
+	UWORD left;
+	int r = src_open(&osrc, ws.arch);
+
+	if (!r)
+		r = find_eocd(&osrc);
+	if (r)
+		return r;
+	off = old_cd = zend.cd;
+	old_cdsize = zend.cdsize;
+	old_at = zend.at;
+	old_note = zend.note;
+	for (left = zend.count; !r && left; left--) {
+		here = off;
+		r = read_central(&osrc, &off, &ztmp);
+		if (!r && (ztmp.lho >= old_cd || ztmp.csize > old_cd - ztmp.lho))
+			r = FM_ERR_BADARCHIVE;
+		if (!r)
+			r = fm_arc_add(ztmp.name, here, 0);
+	}
+	return r ? r : off - old_cd > old_cdsize ? FM_ERR_BADARCHIVE : 0;
+}
+
+static void arc_unscan(void) {
+	src_close(&osrc);
+}
+
+static int arc_info(const struct fm_arc_rec *rec, struct fm_arc_info *i) {
+	ULONG off = rec->at;
+	int n, r = rec->flags & FM_ARC_NEW ? ws_entry(off, &ztmp)
+					   : read_central(&osrc, &off, &ztmp);
+	if (r)
+		return r;
+	n = (int)strlen(ztmp.name);
+	i->dir = (n && ztmp.name[n - 1] == '/') || attr_dir(&ztmp);
+	n = rel_len(ztmp.name);
+	memcpy(i->name, ztmp.name, (unsigned long)n);
+	i->name[n] = 0;
+	i->prot = prot_of(&ztmp);
+	i->csize = ztmp.csize;
+	return 0;
+}
+
+static LONG arc_oread(ULONG off, UBYTE *buf, ULONG n) {
+	return src_read(&osrc, off, buf, n);
+}
+
+// The old directory and end once more behind the old end: valid as they are,
+// until new entries are written over them. And then there is room for a
+// directory, even if the disk gets full.
+static int arc_extend(void) {
+	ULONG from = ws.old_size, n = old_at + 22 + old_note - old_cd;
+	int r = fm_arc_room(ws.u, ws.arch, n);
+
+	if (r)
+		return FM_ERR_FULL;
+	ws.added = from;
+	ws.pos = from;
+	r = fm_arc_copy(old_cd, n);
+	n = 22 + old_note;
+	if (r && ws.high - from >= n) { // full after all: what was written
+		ws.pos = ws.high - n;   // ends with the old end at least
+		fm_arc_copy(old_at, n);
+	}
+	ws.pos = from;
+	return r;
+}
+
+static int arc_mkdir(const char *rel) {
+	static char name[FM_MAX_PATH];
+	int n = ws_name(rel, 1, name), r;
+	LONG hlen = n < 0 ? n : ws_local(ws.pos, name, n, 0, RWED);
+
+	if (hlen < 0)
+		return (int)hlen;
+	r = fm_arc_add(rel, ws.pos, FM_ARC_NEW);
+	if (r)
+		return r;
+	ws.last = ws.pos;
+	ws.pos += (ULONG)hlen;
+	return 0;
+}
+
+// The new name of an old entry in ztmp.name, or 0 if it keeps the old one.
+static int new_name(void) {
+	int n = (int)strlen(ztmp.name), dir = n && ztmp.name[n - 1] == '/', r;
+
+	if (!ws.rens)
+		return 0;
+	if (dir)
+		ztmp.name[n - 1] = 0;
+	r = fm_arc_newname(ztmp.name);
+	n = (int)strlen(ztmp.name);
+	if (dir) {
+		if (n >= FM_MAX_PATH - 1)
+			return FM_ERR_LONG;
+		ztmp.name[n++] = '/';
+		ztmp.name[n] = 0;
+	}
+	return r;
+}
+
+// Does s look like UTF-8? A renamed entry that is marked as UTF-8 keeps the
+// mark only then.
+static int utf8(const char *t) {
+	const UBYTE *s = (const UBYTE *)t;
+	while (*s) {
+		int more = *s < 0x80 ? 0 : (*s & 0xE0) == 0xC0 ? 1
+			   : (*s & 0xF0) == 0xE0 ? 2 : (*s & 0xF8) == 0xF0 ? 3 : 9;
+		if (more == 9)
+			return 0;
+		for (s++; more; more--, s++)
+			if ((*s & 0xC0) != 0x80)
+				return 0;
+	}
+	return 1;
+}
+
+// Emit the header at off of the old archive (hl bytes, then nl of name, xl
+// of extra fields and cl of comment) with the name in ztmp.name, which is
+// another one, and without the field that repeats the old one.
+static int emit_renamed(ULONG off, ULONG hl, ULONG nl, ULONG xl, ULONG cl) {
+	ULONG x = off + hl + nl, end = x + xl, keep = 0, k;
+	int n = (int)strlen(ztmp.name), r = 0, pass;
+	UBYTE b[64], *h = hl == 30 ? whdr + 6 : whdr + 8;
+
+	if (!utf8(ztmp.name))
+		wr16(h, rd16(h) & ~0x0800UL); // general flags
+	wr16(h + 20, (ULONG)n);
+	for (pass = 0; pass < 2 && !r; pass++) { // count, then write
+		if (pass) {
+			wr16(h + 22, keep);
+			r = fm_arc_emit(whdr, hl);
+			if (!r)
+				r = fm_arc_emit((UBYTE *)ztmp.name, (ULONG)n);
+		}
+		for (x = off + hl + nl; !r && x + 4 <= end;) {
+			ULONG l;
+			r = src_get(&osrc, x, b, 4);
+			l = 4 + rd16(b + 2);
+			if (r || l > end - x)
+				break; // the rest makes no sense: left out
+			if (rd16(b) != EXTRA_UNAME) {
+				keep += pass ? 0 : l;
+				for (k = 0; pass && !r && k < l;) {
+					ULONG m = l - k < 64 ? l - k : 64;
+					r = src_get(&osrc, x + k, b, m);
+					if (!r)
+						r = fm_arc_emit(b, m);
+					k += m;
+				}
+			}
+			x += l;
+		}
+	}
+	for (k = 0; !r && k < cl;) {
+		ULONG m = cl - k < 64 ? cl - k : 64;
+		r = src_get(&osrc, end + k, b, m);
+		if (!r)
+			r = fm_arc_emit(b, m);
+		k += m;
+	}
+	return r;
+}
+
+#define EACH_OLD(b, i, k) \
+	for (b = ws.first, i = 0; (k = fm_arc_each(&b, &i)) != 0;) \
+		if (!(k->flags & (FM_ARC_NEW | FM_ARC_SUB)))
+
+// Copy the entries that stay (rewrite). From here on the index is not needed
+// for names: hash becomes where the entry was, and then where it is, parent
+// its packed size.
+static int keep_entries(void) {
+	struct fm_arc_blk *b, *b2;
+	struct fm_arc_rec *k, *q;
+	ULONG from = 0, to = 0, off; // the run
+	UWORD i, i2;
+	int r = 0;
+
+	EACH_OLD(b, i, k) { // the directory in one go
+		off = k->at;
+		r = read_central(&osrc, &off, &ztmp);
+		if (r)
+			return r;
+		k->hash = ztmp.lho;
+		k->parent = ztmp.csize;
+		k->flags &= (UWORD)~(FM_ARC_MOVED | FM_ARC_TAG);
+		if (k->flags & FM_ARC_GONE)
+			continue;
+		if (ztmp.flags & 8)
+			k->flags |= FM_ARC_TAG; // sizes follow the data
+		r = new_name();
+		if (r < 0)
+			return r;
+		if (r)
+			k->flags |= FM_ARC_MOVED;
+	}
+	EACH_OLD(b, i, k) {
+		ULONG lho = k->hash, next = old_cd, len, nl, xl;
+		UBYTE h[30];
+		if (k->flags & FM_ARC_GONE)
+			continue;
+		// What follows it in the file tells its length, mostly.
+		for (b2 = b, i2 = i; (q = fm_arc_each(&b2, &i2)) != 0;)
+			if (!(q->flags & (FM_ARC_NEW | FM_ARC_SUB))) {
+				next = q->hash;
+				break;
+			}
+		len = 30 + k->parent;
+		if ((k->flags & FM_ARC_MOVED) || next < lho + len
+		    || next > lho + len + 600) {
+			r = src_get(&osrc, lho, h, 30);
+			if (!r && rd32(h) != SIG_LOCAL)
+				r = FM_ERR_BADARCHIVE;
+			if (r)
+				return r;
+			nl = rd16(h + 26);
+			xl = rd16(h + 28);
+			len += nl + xl;
+			if (k->flags & FM_ARC_TAG) { // CRC and sizes, maybe
+				UBYTE d[4];          // with a signature
+				r = src_get(&osrc, lho + len, d, 4);
+				if (r)
+					return r;
+				len += rd32(d) == 0x08074b50UL ? 16 : 12;
+			}
+			if (len > old_cd - lho)
+				return FM_ERR_BADARCHIVE;
+			next = lho + len;
+			if (k->flags & FM_ARC_MOVED) {
+				r = fm_arc_copy(from, to - from);
+				k->hash = ws.pos;
+				off = k->at;
+				if (!r)
+					r = read_central(&osrc, &off, &ztmp);
+				if (!r && new_name() < 0)
+					r = FM_ERR_LONG;
+				memcpy(whdr, h, 30);
+				if (!r)
+					r = emit_renamed(lho, 30, nl, xl, 0);
+				if (!r)
+					r = fm_arc_emit(0, 0);
+				if (r)
+					return r;
+				from = lho + 30 + nl + xl;
+				to = next;
+				continue;
+			}
+		}
+		if (lho != to) {
+			r = fm_arc_copy(from, to - from);
+			if (r)
+				return r;
+			from = lho;
+		}
+		k->hash = ws.pos + (lho - from);
+		to = next;
+	}
+	return fm_arc_copy(from, to - from);
+}
+
+// The size of the new entries' directory records.
+static int new_records(ULONG *size) {
+	struct fm_arc_blk *b = ws.first;
+	struct fm_arc_rec *k;
+	UWORD i = 0;
+	int r = 0;
+
+	*size = 0;
+	while (!r && (k = fm_arc_each(&b, &i)) != 0)
+		if ((k->flags & (FM_ARC_NEW | FM_ARC_SUB | FM_ARC_GONE))
+		    == FM_ARC_NEW) {
+			r = ws_entry(k->at, &ztmp);
+			*size += 46 + strlen(ztmp.name) + strlen(znote);
+		}
+	return r;
+}
+
+// Write the central directory and the EOCD at pos.
+static int directory(void) {
+	struct fm_arc_blk *b;
+	struct fm_arc_rec *k;
+	ULONG start = ws.pos, count = ws.nnew, nl, xl, cl;
+	UWORD i;
+	int r = 0;
+
+	if (ws.mode == FM_ARC_APPEND) {
+		count += ws.nold;
+		r = fm_arc_copy(old_cd, old_cdsize);
+	} else if (ws.mode == FM_ARC_REWRITE) {
+		EACH_OLD(b, i, k) {
+			if (k->flags & FM_ARC_GONE)
+				continue;
+			count++;
+			r = src_get(&osrc, k->at, whdr, 46);
+			if (r)
+				return r;
+			nl = rd16(whdr + 28);
+			xl = rd16(whdr + 30);
+			cl = rd16(whdr + 32);
+			wr32(whdr + 42, k->hash);
+			if (k->flags & FM_ARC_MOVED) {
+				ULONG off = k->at;
+				r = read_central(&osrc, &off, &ztmp);
+				if (!r && new_name() < 0)
+					r = FM_ERR_LONG;
+				if (!r)
+					r = emit_renamed(k->at, 46, nl, xl, cl);
+			} else {
+				ULONG at = k->at + 46, left = nl + xl + cl;
+				r = fm_arc_emit(whdr, 46);
+				while (!r && left) {
+					ULONG n = left < sizeof(whdr) ? left
+							: sizeof(whdr);
+					r = src_get(&osrc, at, whdr, n);
+					if (!r)
+						r = fm_arc_emit(whdr, n);
+					at += n;
+					left -= n;
+				}
+			}
+			if (r)
+				return r;
+		}
+	}
+	for (b = ws.first, i = 0; !r && (k = fm_arc_each(&b, &i)) != 0;) {
+		ULONG ext;
+		if ((k->flags & (FM_ARC_NEW | FM_ARC_SUB | FM_ARC_GONE))
+		    != FM_ARC_NEW)
+			continue;
+		r = ws_entry(k->at, &ztmp);
+		if (r)
+			break;
+		nl = strlen(ztmp.name);
+		cl = strlen(znote);
+		ext = ztmp.ext;
+		if (nl && ztmp.name[nl - 1] == '/')
+			ext |= 0x10; // MS-DOS directory bit, for other tools
+		memset(whdr, 0, 46);
+		wr32(whdr, SIG_CENTRAL);
+		whdr[4] = 20;           // made by: spec 2.0 ...
+		whdr[5] = 1;            // ... on an Amiga
+		wr16(whdr + 6, 20);
+		wr16(whdr + 10, ztmp.method);
+		wr16(whdr + 12, ztmp.time);
+		wr16(whdr + 14, ztmp.date);
+		wr32(whdr + 16, ztmp.crc);
+		wr32(whdr + 20, ztmp.csize);
+		wr32(whdr + 24, ztmp.usize);
+		wr16(whdr + 28, nl);
+		wr16(whdr + 32, cl);    // comment
+		wr32(whdr + 38, ext);
+		wr32(whdr + 42, k->at);
+		memcpy(whdr + 46, ztmp.name, nl);
+		memcpy(whdr + 46 + nl, znote, cl);
+		r = fm_arc_emit(whdr, 46 + nl + cl);
+	}
+	if (r)
+		return r;
+	cl = ws.mode == FM_ARC_CREATE ? 0 : old_note;
+	memset(whdr, 0, 22);
+	wr32(whdr, SIG_EOCD);
+	wr16(whdr + 8, count);
+	wr16(whdr + 10, count);
+	wr32(whdr + 12, ws.pos + ws.buffed - start);
+	wr32(whdr + 16, start);
+	wr16(whdr + 20, cl);
+	r = fm_arc_emit(whdr, 22);
+	if (!r)
+		r = fm_arc_emit(0, 0);
+	return r || !cl ? r : fm_arc_copy(old_at + 22, cl);
+}
+
+static int arc_finish(void) {
+	int r = ws.mode == FM_ARC_REWRITE ? keep_entries() : 0, first = 0;
+
+	if (ws.mode == FM_ARC_KEEP)
+		return 0;
+	while (!r) {
+		ULONG at = ws.pos, n;
+		ws.buffed = 0;
+		if (ws.high > at) {
+			// An entry that was cut off left bytes behind, or it is
+			// the room taken in arc_extend(); KS1.3 cannot shorten
+			// a file. So the end goes to the end of all that.
+			r = new_records(&n);
+			if (r)
+				break;
+			n += 22;
+			if (ws.mode == FM_ARC_APPEND)
+				n += old_cdsize + old_note;
+			if (ws.high - at > n && ws.mode != FM_ARC_REWRITE)
+				ws.pos = ws.high - n;
+		}
+		r = directory();
+		if (!r && ws.mode == FM_ARC_REWRITE && ws.high > ws.pos)
+			r = FM_ERR_IO; // an entry that was cut off is longer
+			               // than all of it: other programs would
+			               // not find the end. The old one stays
+		if (!r || !ws.nnew || ws.mode == FM_ARC_REWRITE)
+			break;
+		if (!first)
+			first = r;
+		ws.pos = at;
+		fm_arc_cut(); // no room: try without the last one
+		r = 0;
+	}
+	return r ? r : first; // (first: something is missing)
+}
+
+static int arc_check(const char *path, ULONG count) {
+	ULONG off;
+	int r = src_open(&osrc, path);
+
+	if (!r)
+		r = find_eocd(&osrc);
+	if (!r && zend.count != count)
+		r = FM_ERR_BADARCHIVE;
+	for (off = zend.cd; !r && count; count--) {
+		r = read_central(&osrc, &off, &ztmp);
+		if (!r && ztmp.lho + 30 + ztmp.csize > zend.cd)
+			r = FM_ERR_BADARCHIVE;
+	}
+	src_close(&osrc);
+	return r;
+}
+
+static int arc_pack(void) {
+	return fm_deflate_init() ? 0 : FM_ERR_NOMEM;
+}
+
+static const struct fm_arc_fmt arc_fmt = {
+	.split = split,
+	.ops = &fm_zip_ops,
+	.scan = arc_scan,
+	.unscan = arc_unscan,
+	.info = arc_info,
+	.oread = arc_oread,
+	.extend = arc_extend,
+	.mkdir = arc_mkdir,
+	.finish = arc_finish,
+	.check = arc_check,
+	.pack = arc_pack,
+	.unpack = fm_deflate_release,
+};
+
+// ---- an entry
+
 // Compressed bytes from fm_deflate go straight after the local header.
 static LONG ws_out(void *ctx, const UBYTE *buf, ULONG n) {
 	int r;
 	(void)ctx;
-	r = ws_put(ws.data + ws.csize, buf, n);
+	r = fm_arc_put(ws.data + ws.csize, buf, n);
 	if (r)
 		return r;
 	ws.csize += n;
 	return (LONG)n;
 }
 
-static struct fm_file *ws_open(const char *arch, const char *rel) {
+static struct fm_file *ws_open(const char *arch, const char *rel, int replace) {
 	static char name[FM_MAX_PATH];
 	LONG hlen = 0;
-	int n, r = ws_begin(arch);
+	int n = 0, r = fm_arc_begin(&arc_fmt, arch);
 
 	if (!r && ws.writing)
 		r = FM_ERR_INUSE; // one entry at a time
-	if (!r && ws_find(rel) != NOPOS)
-		r = FM_ERR_EXISTS;
+	if (!r && ws.nold + ws.nnew >= 65534)
+		r = FM_ERR_NOTSUP; // more needs ZIP64
+	if (!r) {
+		int there = fm_arc_find(rel, 0, 0);
+		if (there < 0)
+			r = there;
+		else if (there && (!replace || there == 2 || fm_arc_added(rel)))
+			r = FM_ERR_EXISTS;
+		else if (there)
+			r = fm_arc_rewrite();
+		else
+			replace = 0;
+	}
 	if (!r) {
 		n = ws_name(rel, 0, name);
 		r = n < 0 ? n : 0;
 	}
 	if (!r)
+		r = fm_arc_pack();
+	if (!r)
+		r = fm_arc_out();
+	if (!r)
 		r = fm_deflate_begin(ws_out, 0);
 	if (!r) {
-		hlen = ws_local(ws.pos, name, n, 8, 0, 0, 0, RWED);
+		hlen = ws_local(ws.pos, name, n, 8, RWED);
 		if (hlen < 0) {
 			r = (int)hlen;
 			fm_deflate_abort();
 		}
 	}
+	next_note[0] = 0;
 	if (r) {
-		next_note[0] = 0;
 		fail(r);
 		return 0;
 	}
-	ws.prev = ws.last;
-	ws.last = ws.pos;
+	ws.cur = ws.pos;
 	ws.data = ws.pos + (ULONG)hlen;
 	ws.crc = ws.usize = ws.csize = 0;
-	ws.cur_hash = name_hash(rel, rel_len(rel));
 	ws.failed = 0;
+	ws.replace = (UBYTE)replace;
 	ws.writing = 1;
 	return (struct fm_file *)&ws;
 }
@@ -788,18 +1132,18 @@ static int ws_close(void) {
 		wr32(b, ws.crc);
 		wr32(b + 4, ws.csize);
 		wr32(b + 8, ws.usize);
-		r = ws_put(ws.last + 14, b, 12);
+		r = fm_arc_put(ws.cur + 14, b, 12);
 	}
-	if (r) { // drop the entry: the next one overwrites it
-		ws.last = ws.prev;
+	if (!r)
+		r = ws_entry(ws.cur, &ztmp);
+	if (!r)
+		r = fm_arc_add(ztmp.name, ws.cur, FM_ARC_NEW);
+	if (r) // drop the entry: the next one overwrites it
 		return fail(r);
-	}
-	if (ws.nidx < ZIDX) {
-		ws.idx_hash[ws.nidx] = ws.cur_hash;
-		ws.idx_off[ws.nidx++] = ws.last;
-	}
 	ws.pos = ws.data + ws.csize;
-	ws.count++;
+	ws.last = ws.cur;
+	if (ws.replace && (r = fm_arc_replaced()) != 0)
+		return fail(r);
 	return 0;
 }
 
@@ -816,7 +1160,7 @@ static int zip_claims(const char *path) {
 		return 0;
 	// The archive being written: its file is open for writing, so its
 	// own provider calls it "in use" - but it is ours until flush().
-	if (ws.active && same_ci(ws.arch, arch))
+	if (fm_arc_active(&arc_fmt, arch))
 		return 10;
 	if (claim_path[0] && same_ci(claim_path, arch))
 		return claim_ok ? 10 : 0;
@@ -839,31 +1183,30 @@ static int zip_claims(const char *path) {
 
 static struct fm_file *zip_opendir(const char *path) {
 	const char *rel;
-	struct zdir *d = 0;
-	int i, r, n;
+	struct zdir *d;
+	int r, n;
 
 	if (!split(path, arch, &rel)) {
 		fail(FM_ERR_NOTFOUND);
 		return 0;
 	}
-	if (ws.active && same_ci(ws.arch, arch)) {
-		fail(FM_ERR_INUSE); // being written: listable after flush()
+	if (fm_arc_writing(&arc_fmt, arch)) {
+		fail(FM_ERR_INUSE); // listable after flush()
 		return 0;
 	}
-	for (i = 0; i < FM_ZIP_MAX_DIRS; i++)
-		if (!zdirs[i].used) {
-			d = &zdirs[i];
-			break;
-		}
+	d = ndirs < FM_ZIP_MAX_DIRS ? fm_mem_alloc(sizeof(*d)) : 0;
 	if (!d) {
 		fail(FM_ERR_NOMEM);
 		return 0;
 	}
 	r = src_open(&d->src, arch);
 	if (!r)
-		r = find_eocd(&d->src, &d->next, &d->left);
+		r = find_eocd(&d->src);
+	d->next = zend.cd;
+	d->left = zend.count;
 	if (r) {
 		src_close(&d->src);
+		fm_mem_free(d, sizeof(*d));
 		fail(r);
 		return 0;
 	}
@@ -874,7 +1217,7 @@ static struct fm_file *zip_opendir(const char *path) {
 	d->prefix[n] = 0;
 	d->plen = (UWORD)n;
 	d->nseen = 0;
-	d->used = 1;
+	ndirs++;
 	return (struct fm_file *)d;
 }
 
@@ -922,7 +1265,8 @@ static LONG zip_readdir(struct fm_file *f, struct fm_entry *e) {
 static int zip_closedir(struct fm_file *f) {
 	struct zdir *d = (struct zdir *)f;
 	src_close(&d->src);
-	d->used = 0;
+	fm_mem_free(d, sizeof(*d));
+	ndirs--;
 	return 0;
 }
 
@@ -942,12 +1286,11 @@ static int zip_stat(const char *path, struct fm_entry *e) {
 		e->prot = RWED;
 		return 0;
 	}
-	if (ws.active && same_ci(ws.arch, arch)) { // being written
-		ULONG off = ws_find(rel), next;
-		r = off == NOPOS ? 0 : ws_entry(off, &ztmp, &next);
-		if (!r && off != NOPOS)
-			r = ztmp.name[0] && ztmp.name[strlen(ztmp.name) - 1] == '/'
-			    ? 2 : 1;
+	if (fm_arc_look(&arc_fmt, arch)) {
+		struct fm_arc_rec *rec;
+		r = fm_arc_find(rel, &rec, 0); // (leaves the entry in ztmp)
+		if (r > 0 && (rec->flags & FM_ARC_SUB))
+			znote[0] = 0;
 	} else {
 		r = src_open(&stat_src, arch);
 		if (!r)
@@ -972,33 +1315,36 @@ static LONG zip_inflate_in(void *ctx, UBYTE *buf, ULONG max);
 
 static struct fm_file *zip_open(const char *path, ULONG mode) {
 	const char *rel;
-	struct zfile *zf = 0;
+	struct zfile *zf;
 	struct zent *z = &ztmp;
 	UBYTE h[30];
-	int i, r;
+	int r;
 
 	if (!split(path, arch, &rel) || !*rel) {
 		fail(FM_ERR_NOTSUP);
 		return 0;
 	}
 	if (mode != FM_OPEN_READ)
-		return ws_open(arch, rel); // new archives only
-	if (ws.active && same_ci(ws.arch, arch)) {
+		return ws_open(arch, rel, mode == FM_OPEN_REPLACE);
+	if (fm_arc_writing(&arc_fmt, arch)) {
 		fail(FM_ERR_INUSE);
 		return 0;
 	}
-	for (i = 0; i < FM_ZIP_MAX_FILES; i++)
-		if (!zfiles[i].used) {
-			zf = &zfiles[i];
-			break;
-		}
+	zf = nfiles < FM_ZIP_MAX_FILES ? fm_mem_alloc(sizeof(*zf)) : 0;
 	if (!zf) {
 		fail(FM_ERR_NOMEM);
 		return 0;
 	}
 	r = src_open(&zf->src, arch);
 	if (!r) {
-		r = find_entry(&zf->src, rel, z);
+		struct fm_arc_rec *rec;
+		if (!fm_arc_look(&arc_fmt, arch))
+			r = find_entry(&zf->src, rel, z);
+		else { // (leaves the entry in *z)
+			r = fm_arc_find(rel, &rec, 0);
+			if (r > 0 && (rec->flags & FM_ARC_NEW))
+				r = FM_ERR_INUSE; // written by this command
+		}
 		if (r == 0)
 			r = FM_ERR_NOTFOUND;
 		else if (r == 2)
@@ -1029,10 +1375,11 @@ static struct fm_file *zip_open(const char *path, ULONG mode) {
 		r = fm_inflate_begin(zip_inflate_in, zf); // one stream at a time
 	if (r) {
 		src_close(&zf->src);
+		fm_mem_free(zf, sizeof(*zf));
 		fail(r);
 		return 0;
 	}
-	zf->used = 1;
+	nfiles++;
 	return (struct fm_file *)zf;
 }
 
@@ -1101,7 +1448,8 @@ static int zip_close(struct fm_file *f) {
 		fm_inflate_end();
 	zf->inflating = 0;
 	src_close(&zf->src);
-	zf->used = 0;
+	fm_mem_free(zf, sizeof(*zf));
+	nfiles--;
 	return 0;
 }
 
@@ -1111,106 +1459,102 @@ static LONG zip_write(struct fm_file *f, const void *buf, ULONG len) {
 	return ws_write(buf, len);
 }
 
-// The archive being written, if path is inside it (rel = the part after).
-static int in_session(const char *path, const char **rel) {
-	return split(path, arch, rel) && ws.active && same_ci(ws.arch, arch);
+static int zip_unlink(const char *path, int force) {
+	(void)force;
+	return fail(fm_arc_at(&arc_fmt, path, FM_ARC_DEL));
 }
 
-static int zip_unlink(const char *path, int force) {
-	const char *rel;
-	ULONG off;
+static int zip_unlink_tree(const char *path, int force) {
+	return fail(fm_arc_at(&arc_fmt, path, force ? FM_ARC_FORCE : FM_ARC_TREE));
+}
 
-	(void)force;
-	if (!in_session(path, &rel) || !*rel)
-		return fail(FM_ERR_NOTSUP); // archives are not modified in place
-	off = ws_find(rel);
-	if (off == NOPOS)
-		return fail(FM_ERR_NOTFOUND);
-	if (off != ws.last || ws.writing)
-		return fail(FM_ERR_NOTSUP); // only the entry just written
-	// Cut it off (a cancelled or failed copy): the next entry, or the
-	// central directory, is written over it.
-	ws.pos = off;
-	ws.last = ws.prev;
-	ws.prev = NOPOS;
-	ws.count--;
-	if (ws.nidx > 0 && ws.idx_off[ws.nidx - 1] == off)
-		ws.nidx--;
-	return 0;
+static int zip_added(const char *path) {
+	return fm_arc_at(&arc_fmt, path, FM_ARC_ASK_ADDED) > 0;
 }
 
 static int zip_rename(const char *oldpath, const char *newpath) {
-	(void)oldpath;
-	(void)newpath;
-	return fail(FM_ERR_NOTSUP);
+	return fail(fm_arc_move(&arc_fmt, oldpath, newpath));
+}
+
+static int zip_can_change(const char *path, ULONG bytes) {
+	return fail(fm_arc_can_change(&arc_fmt, path, bytes));
 }
 
 static int make_dir(const char *path) {
 	static char name[FM_MAX_PATH];
 	const char *rel;
 	LONG hlen;
-	int n, r;
+	int n, r = fm_arc_session(&arc_fmt, path, &rel);
 
-	if (!split(path, arch, &rel))
-		return fail(FM_ERR_NOTSUP);
-	r = ws_begin(arch);
+	if (r || !*rel)
+		return r; // the archive itself: created
+	r = fm_arc_find(rel, 0, 0);
 	if (r)
-		return fail(r);
-	if (!*rel)
-		return 0; // the archive itself: created
-	if (ws.writing)
-		return fail(FM_ERR_INUSE);
-	if (ws_find(rel) != NOPOS)
-		return fail(FM_ERR_EXISTS);
+		return r < 0 ? r : FM_ERR_EXISTS;
+	if (ws.nold + ws.nnew >= 65534)
+		return FM_ERR_NOTSUP;
 	n = ws_name(rel, 1, name);
 	if (n < 0)
-		return fail(n);
-	hlen = ws_local(ws.pos, name, n, 0, 0, 0, 0, RWED);
+		return n;
+	r = fm_arc_out();
+	if (r)
+		return r;
+	hlen = ws_local(ws.pos, name, n, 0, RWED);
 	if (hlen < 0)
-		return fail((int)hlen);
-	ws.prev = ws.last;
+		return (int)hlen;
+	r = fm_arc_add(rel, ws.pos, FM_ARC_NEW);
+	if (r)
+		return r;
 	ws.last = ws.pos;
-	ws_index(rel, ws.pos);
 	ws.pos += (ULONG)hlen;
-	ws.count++;
 	return 0;
 }
 
 static int zip_mkdir(const char *path) {
 	int r = make_dir(path);
 	next_note[0] = 0; // used up, also when nothing was written
-	return r;
+	return r ? fail(r) : 0;
+}
+
+// The header of an entry this command has written.
+static int own_header(const char *path, ULONG *off) {
+	struct fm_arc_rec *rec;
+	const char *rel;
+	int r;
+
+	*off = FM_ARC_NONE;
+	if (!fm_arc_inside(&arc_fmt, path, &rel))
+		return FM_ERR_NOTSUP;
+	if (!*rel)
+		return 0;
+	r = fm_arc_find(rel, &rec, 0);
+	if (r <= 0)
+		return r ? r : FM_ERR_NOTFOUND;
+	if (!(rec->flags & FM_ARC_NEW) || (rec->flags & FM_ARC_SUB))
+		return FM_ERR_NOTSUP;
+	*off = rec->at;
+	return fm_arc_get(*off, whdr, 30);
 }
 
 static int zip_set_prot(const char *path, ULONG mask, ULONG setbits,
 			ULONG clearbits) {
-	const char *rel;
-	ULONG off, nl, old;
-	int r;
+	ULONG off, old, at;
+	int r = own_header(path, &off);
 
-	if (!in_session(path, &rel))
-		return fail(FM_ERR_NOTSUP);
-	if (!*rel)
+	if (r)
+		return fail(r);
+	if (off == FM_ARC_NONE)
 		return 0;
-	off = ws_find(rel);
-	if (off == NOPOS)
-		return fail(FM_ERR_NOTFOUND);
-	r = ws_get(off, whdr, 30);
+	at = off;
+	off += 30 + rd16(whdr + 26);
+	r = fm_arc_get(off, whdr, LOCAL_EXTRA);
 	if (r)
 		return fail(r);
-	nl = rd16(whdr + 26);
-	if (rd16(whdr + 28) < LOCAL_EXTRA)
-		return fail(FM_ERR_NOTSUP);
-	r = ws_get(off + 30 + nl, whdr, LOCAL_EXTRA);
-	if (r)
-		return fail(r);
-	if (rd16(whdr) != EXTRA_FM)
-		return fail(FM_ERR_NOTSUP);
 	old = rd32(whdr + 4);
 	wr32(whdr, ((old & ~(clearbits & mask)) | (setbits & mask))
 		   & FM_PROT_ALL);
-	r = ws_put(off + 30 + nl + 4, whdr, 4);
-	return r ? fail(r) : 0;
+	r = fm_arc_put(off + 4, whdr, 4);
+	return r ? fail(fm_arc_broken(at, r)) : 0;
 }
 
 static int zip_get_comment(const char *path, char *out) {
@@ -1230,101 +1574,41 @@ static void zip_next_comment(const char *text) {
 	fm_comment_copy(next_note, (const UBYTE *)text, FM_MAX_COMMENT);
 }
 
-// The entry's own date in place of the time of packing; zip_flush() copies
+// The entry's own date in place of the time of packing; directory() copies
 // it into the central directory.
 static int zip_set_date(const char *path, const struct fm_entry *e) {
-	const char *rel;
-	ULONG off, t = fm_dos_stamp(e);
+	ULONG off;
 	UBYTE b[4];
-	int r;
+	int r = own_header(path, &off);
 
-	if (!in_session(path, &rel))
-		return fail(FM_ERR_NOTSUP);
-	if (!*rel)
-		return 0;
-	off = ws_find(rel);
-	if (off == NOPOS)
-		return fail(FM_ERR_NOTFOUND);
-	wr16(b, t & 0xFFFF);
-	wr16(b + 2, t >> 16);
-	r = ws_put(off + 10, b, 4);
+	if (!r && off != FM_ARC_NONE) {
+		wr32(b, fm_dos_stamp(e));
+		r = fm_arc_put(off + 10, b, 4);
+		if (r)
+			fm_arc_broken(off, r);
+	}
 	return r ? fail(r) : 0;
 }
 
-// Finish the archive being written: central directory + EOCD, close.
-static int zip_flush(const char *path) {
+// Finish what was done to the archive.
+static int zip_flush(const char *path, int err, fm_flush_step step, void *ctx) {
 	const char *rel;
-	ULONG off = 0, out, next, nl, cl, ext, comment;
-	UWORD i;
-	int r = 0;
+	int r;
 
-	if (!in_session(path, &rel))
+	if (!fm_arc_inside(&arc_fmt, path, &rel))
 		return 0;
 	if (ws.writing) { // an entry left open: drop it
 		fm_deflate_abort();
 		ws.writing = 0;
-		ws.last = ws.prev;
 	}
-	out = ws.pos;
-	for (i = 0; i < ws.count && !r; i++) {
-		r = ws_entry(off, &ztmp, &next);
-		if (r)
-			break;
-		nl = strlen(ztmp.name);
-		cl = strlen(znote);
-		ext = ztmp.ext;
-		if (nl && ztmp.name[nl - 1] == '/')
-			ext |= 0x10; // MS-DOS directory bit, for other tools
-		wr32(whdr, SIG_CENTRAL);
-		whdr[4] = 20;           // made by: spec 2.0 ...
-		whdr[5] = 1;            // ... on an Amiga
-		wr16(whdr + 6, 20);
-		wr16(whdr + 8, 0);
-		wr16(whdr + 10, ztmp.method);
-		wr16(whdr + 12, ztmp.time);
-		wr16(whdr + 14, ztmp.date);
-		wr32(whdr + 16, ztmp.crc);
-		wr32(whdr + 20, ztmp.csize);
-		wr32(whdr + 24, ztmp.usize);
-		wr16(whdr + 28, nl);
-		wr16(whdr + 30, 0);     // extra
-		wr16(whdr + 32, cl);    // comment
-		wr16(whdr + 34, 0);     // disk
-		wr16(whdr + 36, 0);     // internal attributes
-		wr32(whdr + 38, ext);
-		wr32(whdr + 42, off);
-		memcpy(whdr + 46, ztmp.name, nl);
-		memcpy(whdr + 46 + nl, znote, cl);
-		r = ws_put(out, whdr, 46 + nl + cl);
-		out += 46 + nl + cl;
-		off = next;
-	}
-	if (!r) {
-		// Bytes after the EOCD (an entry cut off by a cancel was longer
-		// than what replaced it) become the archive comment.
-		comment = ws.high > out + 22 ? ws.high - (out + 22) : 0;
-		if (comment > 65535)
-			comment = 0;
-		wr32(whdr, SIG_EOCD);
-		wr16(whdr + 4, 0);
-		wr16(whdr + 6, 0);
-		wr16(whdr + 8, ws.count);
-		wr16(whdr + 10, ws.count);
-		wr32(whdr + 12, out - ws.pos);
-		wr32(whdr + 16, ws.pos);
-		wr16(whdr + 20, comment);
-		r = ws_put(out, whdr, 22);
-	}
-	ws.u->close(ws.f);
-	ws.active = 0;
-	fm_deflate_release();
+	r = fm_arc_flush(err, step, ctx);
 	return r ? fail(r) : 0;
 }
 
 const struct fm_provider_ops fm_zip_ops = {
 	.name = "zip",
 	// Shown, not editable: protection bits come from the archive's host
-	// attributes; nothing in an archive can be changed in place.
+	// attributes.
 	.attributes = FM_ATTR_SIZE | FM_ATTR_DATE | FM_ATTR_PROT,
 	.prot_bits = 0,
 	.archive_ext = ".zip", // copying into "<name>.zip/" creates one
@@ -1348,5 +1632,8 @@ const struct fm_provider_ops fm_zip_ops = {
 	.next_comment = zip_next_comment,
 	.volinfo = 0,
 	.flush = zip_flush,
+	.unlink_tree = zip_unlink_tree,
+	.added = zip_added,
+	.can_change = zip_can_change,
 	.idle = fm_inflate_release,
 };

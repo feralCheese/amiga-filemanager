@@ -1,0 +1,45 @@
+w 40
+i 400
+w 280
+i 400
+m 300 32
+c
+w 10
+k A-l
+n 60 bs
+t ARC:mv.zip/out
+k ret
+i 600
+m 631 502
+d
+m 631 400
+m 631 300
+u
+w 30
+m 400 450
+c
+w 10
+k A-l
+n 60 bs
+t ARC:mv.zip/out
+k ret
+i 600
+k A-a
+w 5
+k A-d
+q 900
+k L-v
+i 1500
+s
+k A-q
+w 60
+m 300 32
+c
+w 10
+k A-l
+n 60 bs
+t ARC:mv.zip
+k ret
+i 600
+s
+k A-q

@@ -387,8 +387,11 @@ def packing(tmp):
                            capture_output=True, text=True)
         check(r.returncode == 0 and tree_hashes(rd) == {},
               "delharc reads the cut archive (drawers only)")
+    before = open(os.path.join(work, "new.lha"), "rb").read()
     rc, out = run(["pack", "new.lha", "src"], work)
-    check(rc != 0 and "NOTSUP" in out, "an existing archive is not modified")
+    check(rc != 0 and "EXISTS" in out
+          and open(os.path.join(work, "new.lha"), "rb").read() == before,
+          "packing again what is there leaves the archive as it is")
     sz = os.path.getsize(os.path.join(work, "new.lha"))
     total = sum(len(v) for v in files.values())
     print("  info packed %d bytes into %d (%.0f%%)" % (total, sz,

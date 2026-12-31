@@ -255,6 +255,17 @@ int fm_ados_stat(const char *path, struct fm_entry *e) {
 
 // ---- files ------------------------------------------------------------------
 
+// Is the disk path is on write-protected?
+static int disk_locked(const char *path) {
+	static struct InfoData info __attribute__((aligned(4)));
+	BPTR lock = Lock((CONST_STRPTR)path, ACCESS_READ);
+	int r = lock && Info(lock, &info)
+		&& info.id_DiskState == ID_WRITE_PROTECTED;
+	if (lock)
+		UnLock(lock);
+	return r;
+}
+
 struct fm_file *fm_ados_open(const char *path, ULONG mode) {
 	struct fm_entry e;
 	int slot, have = fm_ados_stat(path, &e) == 0;
@@ -280,12 +291,20 @@ struct fm_file *fm_ados_open(const char *path, ULONG mode) {
 			return 0;
 		}
 		files[slot] = Open((CONST_STRPTR)path, MODE_OLDFILE);
+	} else if (mode == FM_OPEN_CHANGE && !have) {
+		fail(FM_ERR_NOTFOUND);
+		return 0;
 	} else {
 		if (have && !(e.prot & FM_PROT_WRITE)) {
 			fail(FM_ERR_PROT);
 			return 0;
 		}
-		files[slot] = Open((CONST_STRPTR)path, MODE_NEWFILE);
+		if (mode == FM_OPEN_CHANGE && disk_locked(path)) {
+			fail(FM_ERR_WPROT);
+			return 0;
+		}
+		files[slot] = Open((CONST_STRPTR)path, mode == FM_OPEN_CHANGE
+						       ? MODE_OLDFILE : MODE_NEWFILE);
 	}
 	if (!files[slot]) {
 		fail_ioerr();
@@ -459,6 +478,8 @@ int fm_ados_mkdir(const char *path) {
 
 int fm_ados_volinfo(const char *path, ULONG *free_kb, ULONG *total_kb) {
 	static struct InfoData info __attribute__((aligned(4)));
+	char dev[FM_DEV_NAME];
+	int ram = 0;
 	BPTR lock = Lock((CONST_STRPTR)path, ACCESS_READ);
 	ULONG kb_per_block;
 	int ok;
@@ -468,6 +489,10 @@ int fm_ados_volinfo(const char *path, ULONG *free_kb, ULONG *total_kb) {
 	ok = Info(lock, &info);
 	if (!ok)
 		fail_ioerr();
+	dev[0] = 0;
+	if (ok && info.id_NumBlocksUsed >= info.id_NumBlocks)
+		ram = fm_doslist_lock_id(lock, dev) && dev[0]
+		      && fm_doslist_drive_kind(dev) == FM_DRIVE_RAM;
 	UnLock(lock);
 	if (!ok)
 		return last_fm_err;
@@ -482,6 +507,10 @@ int fm_ados_volinfo(const char *path, ULONG *free_kb, ULONG *total_kb) {
 		*total_kb = (ULONG)info.id_NumBlocks / (1024 / (bpb ? bpb : 512));
 		*free_kb = (ULONG)(info.id_NumBlocks - info.id_NumBlocksUsed)
 			   / (1024 / (bpb ? bpb : 512));
+	}
+	if (ram) { // KS1.3's RAM: always says that it is full
+		*free_kb = AvailMem(MEMF_PUBLIC) >> 10;
+		*total_kb += *free_kb;
 	}
 	return 0;
 }
