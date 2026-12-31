@@ -1,0 +1,94 @@
+w 60
+k A-l
+n 40 bs
+t LONG:one
+k ret
+w 130
+m 271 108
+c
+w 10
+k A-r
+w 20
+s
+t 2
+k ret
+w 50
+s
+m 271 108
+c
+w 10
+k A-s
+w 40
+s
+k c
+t note
+k ret
+w 40
+s
+m 271 108
+c
+w 10
+k A-i
+w 30
+m 324 214
+c
+k ret
+w 40
+s
+k A-l
+n 40 bs
+t LONG:out
+k ret
+w 130
+k A-n
+w 20
+n 8 bs
+t a_new_drawer_with_a_name_of_more_than_40_characters
+k ret
+w 50
+s
+k A-l
+n 40 bs
+t LONG:two
+k ret
+w 130
+m 271 108
+c
+w 10
+k A-c
+w 20
+k A-l
+n 40 bs
+t LONG:out/a_new_drawer_with_a_name_of_more_than_40_characters
+k ret
+w 130
+k A-v
+w 80
+s
+k A-a
+w 10
+k A-x
+w 20
+k A-l
+n 70 bs
+t LONG:
+k ret
+w 130
+k A-v
+w 80
+s
+k A-l
+n 40 bs
+t LONG:all
+k ret
+w 130
+k A-f
+w 20
+n 3 bs
+t *txt
+k ret
+w 25
+k L-v
+w 80
+s
+k A-q

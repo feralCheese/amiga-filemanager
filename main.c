@@ -215,7 +215,9 @@ __asm__(
 	"	.popsection\n");
 #endif
 
-#define FM_STACK_SIZE 16384
+// Twice the 5.4K that the deepest case takes (tools/tests/card-keys/deep.txt):
+// Intuition runs on it too, and other programs patch Intuition.
+#define FM_STACK_SIZE 12288
 static int fm_main(void);
 int fm_stack_call(int (*fn)(void), void *lower, void *upper);
 __asm__(
@@ -337,8 +339,6 @@ static int fm_main(void) {
 	// Registration order is the order of the File menu's create commands:
 	// "Create ZIP...", "Create LHA...".
 	fm_provider_register(&fm_lha_ops);
-	fm_inflate_init(); // window from FM_POOL_ARCHIVE (task 6.2)
-	fm_deflate_init(); // 8K window + tables, same pool (task 6.3)
 	fm_prefs_load();   // the computer's name (FileManager.prefs)
 
 #ifdef FM_REPORT

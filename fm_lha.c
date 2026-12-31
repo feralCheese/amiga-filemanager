@@ -127,10 +127,14 @@ static UBYTE hbuf[HBUF];     // header scratch
 static char lnote[FM_MAX_COMMENT]; // comment of the header last read
 static char next_note[FM_MAX_COMMENT]; // see lha_next_comment()
 static char fname[FM_MAX_PATH], pname[FM_MAX_PATH]; // name parts
+static UBYTE name_cut; // they did not fit: the entry must not be used
 static int last_err;
 
 // One-entry cache for claims(): is this archive path a file?
 static char claim_path[FM_MAX_PATH];
+// The archive in the path an operation was given. One at a time: no
+// operation leads to another one of this provider, but for claims().
+static char arch[FM_MAX_PATH];
 static int claim_ok;
 
 static int fail(int e) {
@@ -476,11 +480,16 @@ static void build_name(struct lent *z) {
 					out[n++] = '/';
 				for (i = 0; i < len && n < FM_MAX_PATH - 1; i++)
 					out[n++] = s[i] == ':' ? '_' : s[i];
+				if (i < len)
+					name_cut = 1;
 			}
 			s = *e ? e + 1 : e;
 		}
 	}
 	out[n] = 0;
+	if (name_cut && n)
+		out[n - 1] = FM_NAME_CUT;
+	name_cut = 0;
 }
 
 // Walk an extended header chain from the size field at q. limit = end of
@@ -519,8 +528,10 @@ static int walk_ext(struct lsrc *s, ULONG q, ULONG limit, int fsz,
 		case 0x01: // file name
 		case 0x02: { // directory, 0xFF separated
 			ULONG n = plen;
-			if (n > FM_MAX_PATH - 1)
+			if (n > FM_MAX_PATH - 1) {
 				n = FM_MAX_PATH - 1;
+				name_cut = 1;
+			}
 			r = src_get(s, ppos, hbuf, n);
 			if (r)
 				return r;
@@ -635,6 +646,7 @@ static int read_header(struct lsrc *s, ULONG off, struct lent *z) {
 
 	if (off >= s->size)
 		return 0;
+	name_cut = 0;
 	r = src_get(s, off, hbuf, 1);
 	if (r)
 		return r;
@@ -799,10 +811,10 @@ static void fill(struct fm_entry *e, const struct lent *z, const char *nm,
 	int i;
 
 	memset(e, 0, sizeof(*e));
-	if (nlen > FM_MAX_NAME - 1)
-		nlen = FM_MAX_NAME - 1;
-	for (i = 0; i < nlen; i++)
+	for (i = 0; i < nlen && i < FM_MAX_NAME - 1; i++)
 		e->name[i] = (UBYTE)nm[i];
+	if (i < nlen)
+		e->name[i - 1] = FM_NAME_CUT;
 	e->is_dir = (UBYTE)dir;
 	e->type = dir ? FM_TYPE_DIR : FM_TYPE_FILE;
 	e->size = dir ? 0 : z->usize;
@@ -1221,7 +1233,6 @@ static int lha_claims(const char *path) {
 }
 
 static struct fm_file *lha_opendir(const char *path) {
-	static char arch[FM_MAX_PATH];
 	const char *rel;
 	struct ldir *d = 0;
 	int i, r, n;
@@ -1324,7 +1335,6 @@ static int lha_closedir(struct fm_file *f) {
 }
 
 static int lha_stat(const char *path, struct fm_entry *e) {
-	static char arch[FM_MAX_PATH];
 	const char *rel, *nm;
 	int r, n;
 
@@ -1384,7 +1394,6 @@ static int lha_in(void *ctx, UBYTE *buf, ULONG max) {
 }
 
 static struct fm_file *lha_open(const char *path, ULONG mode) {
-	static char arch[FM_MAX_PATH];
 	const char *rel;
 	struct lfile *lf = 0;
 	struct lent *z = &ltmp;
@@ -1542,7 +1551,6 @@ static LONG lha_write(struct fm_file *f, const void *buf, ULONG len) {
 
 // The archive being written, if path is inside it (rel = the part after).
 static int in_session(const char *path, const char **rel) {
-	static char arch[FM_MAX_PATH];
 	return split(path, arch, rel) && ws.active && same_ci(ws.arch, arch);
 }
 
@@ -1576,7 +1584,6 @@ static int lha_rename(const char *oldpath, const char *newpath) {
 }
 
 static int lha_mkdir(const char *path) {
-	static char arch[FM_MAX_PATH];
 	char note[FM_MAX_COMMENT];
 	const char *rel;
 	ULONG hlen;

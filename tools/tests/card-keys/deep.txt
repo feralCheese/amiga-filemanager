@@ -1,0 +1,49 @@
+w 60
+k A-l
+n 40 bs
+t CARD:L/N.lha
+k ret
+w 150
+k A-a
+w 10
+k A-c
+w 20
+k A-l
+n 40 bs
+t CARD:oz
+k ret
+w 80
+k A-v
+w 150
+k A-v
+w 80
+s
+k r
+w 40
+s
+k r
+w 60
+s
+k A-a
+k A-s
+w 40
+k esc
+w 20
+k A-a
+k A-x
+w 10
+k A-l
+n 40 bs
+t CARD:ol
+k ret
+w 80
+k A-v
+w 100
+k A-a
+k A-t
+w 60
+k esc
+w 20
+k A-u
+w 60
+k A-q

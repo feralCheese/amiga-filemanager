@@ -1,0 +1,52 @@
+w 60
+k A-l
+n 40 bs
+t CARD:z/X.zip
+k ret
+w 80
+k A-a
+w 10
+k A-c
+w 20
+k A-l
+n 40 bs
+t CARD:h
+k ret
+w 80
+a before
+k A-v
+w 120
+a unzip
+w 10
+a after
+k A-l
+n 40 bs
+t CARD:b
+k ret
+w 80
+k A-a
+w 10
+k A-p
+w 30
+k ret
+w 100
+a new_ZIP
+w 10
+a after
+k A-a
+w 10
+k f10
+w 10
+s
+k ret
+w 10
+n 3 down
+k ret
+w 30
+s
+k ret
+w 150
+a new_LHA
+w 10
+a after
+k A-q

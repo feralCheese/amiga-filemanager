@@ -33,13 +33,10 @@ enum fm_pool {
 	FM_POOL_ENTRIES,  // directory entry cache (streamed listings)
 	FM_POOL_TREE,     // treeview nodes
 	FM_POOL_SCRATCH,  // general UI / operation scratch
-	FM_POOL_ARCHIVE,  // archive codecs: 32K inflate window + tables
 	FM_POOL_COUNT
 };
 
 // Allocate the pools sized for the detected system. Returns 1 on success.
-// FM_POOL_ARCHIVE is optional: without it the program still runs and
-// compressed archive entries report FM_ERR_NOMEM.
 int fm_pool_init(void);
 
 // Give every pool back (at exit, or after fm_pool_init failed).
@@ -49,16 +46,10 @@ void fm_pool_free(void);
 void *fm_pool_alloc(int id, ULONG size);
 
 // Memory for one operation (allocated when it starts, freed when it ends;
-// e.g. an LHA entry's decoder). Any memory type. NULL when there is none.
+// e.g. an LHA entry's decoder, or the archive codecs' windows). Any memory type. NULL when there is none.
 // Not for hot paths: once per opened entry / write session is the rule.
 void *fm_mem_alloc(ULONG size);
 void fm_mem_free(void *p, ULONG size);
-
-// The whole of pool id, to borrow while nothing that carves it is running
-// (change disk-copy: Disk Copy's track buffers in the archive codecs'
-// pool, which they set up again at the start of every stream). The
-// contents are lost. Returns the base and *size, or NULL.
-void *fm_pool_lend(int id, ULONG *size);
 
 const char *fm_pool_name(int id);
 ULONG fm_pool_total(int id);
@@ -84,6 +75,7 @@ void fm_sys_stack_paint(void);
 // The program's own stack (main.c): painted whole, so the report gives the
 // exact peak.
 void fm_sys_stack_own(void *lower, ULONG size);
+ULONG fm_sys_stack_peak(void);
 // Console report: chip at start / low-water / largest block, stack peak,
 // and the cache sizes the caller measured (entries, tree nodes).
 void fm_sys_report_usage(ULONG pane_entries, ULONG tree_nodes);

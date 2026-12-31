@@ -203,6 +203,13 @@ int fm_clip_write_begin(const struct fm_clip_head *h, ULONG records) {
 	return 0;
 }
 
+static ULONG left_in_ents;
+
+// The records still to be read, in bytes: more than their names take.
+ULONG fm_clip_records(void) {
+	return left_in_ents;
+}
+
 ULONG fm_clip_record_size(const char *name) {
 	return record_size(name);
 }
@@ -234,7 +241,6 @@ int fm_clip_write_end(void) {
 
 // ---- reading ------------------------------------------------------------------
 
-static ULONG left_in_ents;
 
 // Read a whole string chunk body of len bytes into out (max bytes).
 static int get_string(char *out, ULONG len, ULONG max) {

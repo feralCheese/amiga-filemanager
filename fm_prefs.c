@@ -1,6 +1,7 @@
 // fm_prefs - settings kept between runs. See fm_prefs.h.
 #include "support/gcc8_c_support.h"
 #include "fm_prefs.h"
+#include "fm_sys.h"
 #include "fm_provider.h"
 #include "fm_ops.h"
 
@@ -20,7 +21,7 @@ extern struct DosLibrary *DOSBase;
 #define KEY_TOOLBAR "TOOLBAR="
 #define KEY_VIEW "VIEW="
 #define KEY_FOLDER "FOLDER="
-static char computer[FM_MAX_NAME] = "Amiga";
+static char computer[FM_VOL_NAME] = "Amiga";
 static UWORD split_pm; // tree share of the width in 1/1000, 0 = default
 static UBYTE toolbar_off; // the address toolbar was switched off
 static UBYTE default_view; // 0-3: the view of folders with none of their own
@@ -28,7 +29,7 @@ static int dirty;      // folder views / split changed since the last save
 
 // Folder views, most recently changed first.
 struct fview {
-	char path[FM_MAX_PATH];
+	char *path; // memory of its own
 	UBYTE view, sort, rev, dirs;
 };
 static struct fview folders[FM_PREFS_FOLDERS];
@@ -67,7 +68,7 @@ static void set_name(const char *s, int len) {
 	}
 	while (len > 0 && s[len - 1] == ' ')
 		len--;
-	for (i = 0; i < len && n < FM_MAX_NAME - 1; i++)
+	for (i = 0; i < len && n < FM_VOL_NAME - 1; i++)
 		if ((UBYTE)s[i] >= 32 && (UBYTE)s[i] != 127)
 			computer[n++] = s[i];
 	if (n == 0) { // nothing usable: back to the default
@@ -75,6 +76,26 @@ static void set_name(const char *s, int len) {
 		return;
 	}
 	computer[n] = 0;
+}
+
+static char *copy_of(const char *p, int n) {
+	char *t = (char *)fm_mem_alloc((ULONG)n + 1);
+	if (t) {
+		memcpy(t, p, (unsigned long)n);
+		t[n] = 0;
+	}
+	return t;
+}
+
+static void forget(struct fview *f) {
+	if (f->path)
+		fm_mem_free(f->path, strlen(f->path) + 1);
+	f->path = 0;
+}
+
+void fm_prefs_free(void) {
+	while (nfolders > 0)
+		forget(&folders[--nfolders]);
 }
 
 static int num(const char **p) { // decimal at *p, then past one ','
@@ -113,10 +134,8 @@ static void parse_line(const char *l, int len) {
 		f->rev = (UBYTE)num(&p);
 		f->dirs = (UBYTE)num(&p);
 		n = len - (int)(p - l);
-		if (n < 0 || n > FM_MAX_PATH - 1)
+		if (n < 0 || n > FM_MAX_PATH - 1 || !(f->path = copy_of(p, n)))
 			return;
-		memcpy(f->path, p, (unsigned long)n);
-		f->path[n] = 0;
 		nfolders++;
 	}
 }
@@ -130,7 +149,7 @@ static int read_file(const char *name) {
 
 	if (!fh)
 		return 0;
-	nfolders = 0;
+	fm_prefs_free();
 	while ((got = Read(fh, buf, sizeof(buf))) > 0) {
 		for (i = 0; i < got; i++) {
 			if (buf[i] == '\n') {
@@ -287,11 +306,15 @@ void fm_prefs_folder_set(const char *path, UBYTE view, UBYTE sort, UBYTE rev,
 	struct fview f;
 	int i = find_folder(path), l = (int)strlen(path);
 
-	if (l > FM_MAX_PATH - 1)
+	f.path = copy_of(path, l);
+	if (!f.path)
 		return;
-	if (i < 0) // new: the least recently changed one makes room
-		i = nfolders < FM_PREFS_FOLDERS ? nfolders++ : FM_PREFS_FOLDERS - 1;
-	memcpy(f.path, path, (unsigned long)l + 1);
+	if (i < 0) { // new: the least recently changed one makes room
+		if (nfolders < FM_PREFS_FOLDERS)
+			folders[nfolders++].path = 0;
+		i = nfolders - 1;
+	}
+	forget(&folders[i]);
 	f.view = view;
 	f.sort = sort;
 	f.rev = rev;

@@ -15,6 +15,9 @@
 void fm_bat(char *buf, int max);  // start: buf = ""
 int fm_bs(const char *s);         // append text; returns the length
 int fm_bn(LONG v);                // append a decimal number
+// Append a name for display, at most max characters: of a longer one the
+// beginning and the end, "A_long_na...me.txt".
+int fm_bname(const char *s, int max);
 int fm_blen(void);                // the current length
 
 struct fm_bstate {

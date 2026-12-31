@@ -588,7 +588,7 @@ static int cur_disk;
 // Layout (window-relative), recomputed on open and resize.
 static WORD tree_x, tree_y, tree_w, tree_h, pane_x, pane_w, div_x, status_y;
 static int pane_focus; // 0 = tree has the keyboard, 1 = pane
-static char op_msg[64]; // result of the last operation (status line 2)
+static char op_msg[100]; // result of the last operation (status line 2)
 // Disk Copy's result stays on the status line while its drives come back
 // to DOS (they look like disks inserted) until the next command or
 // selection (change disk-copy).
@@ -641,7 +641,7 @@ static void draw_status(void) {
 		n = (fm_bat(line, max), fm_bs("Find '"));
 		n = fm_bs(fm_find_pattern());
 		n = fm_bs("' in ");
-		n = fm_bs(cur_path[0] ? cur_path : fm_prefs_computer_name());
+		n = fm_bname(cur_path[0] ? cur_path : fm_prefs_computer_name(), 30);
 		n = fm_bs(" - ");
 		n = fm_bn((LONG)fm_find_found());
 		n = fm_bs(fm_find_active() ? " found..." : " found");
@@ -651,7 +651,8 @@ static void draw_status(void) {
 			n = fm_bs(" shown)");
 		}
 	} else {
-	n = (fm_bat(line, max), fm_bs(cur_path[0] ? cur_path : fm_prefs_computer_name()));
+	n = (fm_bat(line, max), // (room behind it for the counts)
+	     fm_bname(cur_path[0] ? cur_path : fm_prefs_computer_name(), 50));
 	n = fm_bs("  ");
 	if (cur_disk) { // "DF1:  No disk"
 		n = fm_bs(fm_disk_state_text(cur_disk));
@@ -668,7 +669,7 @@ static void draw_status(void) {
 	}
 	if (err) {
 		n = fm_bs("  Can't read ");
-		n = fm_bs(epath);
+		n = fm_bname(epath, 40);
 		n = fm_bs(" (");
 		n = fm_bn(err);
 		n = fm_bs(")");
@@ -693,7 +694,7 @@ static void draw_status(void) {
 	} else if (nsel == 1 && fm_pane_selected_entry(&e)) {
 		char prot[9];
 		fm_prot_string(e.prot, prot);
-		n = (fm_bat(line, max), fm_bs((const char *)e.name));
+		n = (fm_bat(line, max), fm_bname((const char *)e.name, 40));
 		n = fm_bs("  ");
 		if (e.is_dir)
 			n = fm_bs("Drawer");
@@ -1010,6 +1011,20 @@ static void report2(const char *verb, ULONG done, ULONG total, int err,
 
 // Appended to the line report() or report2() has just written, when a
 // destination would not take some comments (change keep-file-comments).
+// What a command could not do, and why. For errors before it started.
+static void say_error(const char *what, int err) {
+	(fm_bat(op_msg, sizeof(op_msg)), fm_bs(what), fm_bs(": "));
+	fm_bs(fm_err_text(err));
+}
+
+static void report_names(ULONG n) {
+	if (!n)
+		return;
+	fm_bs(", ");
+	fm_bn((LONG)n);
+	fm_bs(n == 1 ? " name shortened" : " names shortened");
+}
+
 static void report_comments(ULONG lost) {
 	if (!lost)
 		return;
@@ -1042,6 +1057,28 @@ static char tsrc[FM_MAX_PATH], tdir[FM_MAX_PATH];
 static const char *slist;
 static UWORD slist_n;
 static void parent_of(const char *path, char *out);
+
+// ---- path buffers of the commands (change memory-and-long-names) ----
+// A path takes 256 bytes, and only one command runs at a time, so they share
+// these. outer: commands that call another one (Copy To, a drop and Create
+// Archive run a batch; Properties opens a card). leaf: the ones that call
+// none. The test build notes in its results when two use them at once.
+static char leaf[4][FM_MAX_PATH], outer[2][FM_MAX_PATH];
+#if FM_SELFTEST == 4
+static const char *leaf_by, *outer_by;
+static const char **take_bufs(const char **by, const char *who) {
+	extern void fm_selftest_note(const char *a, const char *b);
+	if (*by)
+		fm_selftest_note(*by, who);
+	*by = who;
+	return by;
+}
+static void drop_bufs(const char ***by) { **by = 0; }
+#define USES(b) const char **b##_use __attribute__((cleanup(drop_bufs), unused)) \
+	= take_bufs(&b##_by, __func__)
+#else
+#define USES(b) ((void)0)
+#endif
 
 static const char *dest_dir(void) { return tdir[0] ? tdir : cur_path; }
 
@@ -1077,7 +1114,9 @@ static ULONG src_bytes(void) {
 
 // Next source item: entry and full path. *it starts at 0 (forward) or at
 // fm_pane_count() (backward: deletes and moves, which change the list).
+// 1 = got one, 0 = no more, below 0 the FM_ERR_* why its path is no use.
 static int src_next(ULONG *it, struct fm_entry *e, char *path, int backward) {
+	int r;
 	if (slist) { // in list order either way; vanished items are skipped
 		while (*it < slist_n) {
 			const char *q = slist;
@@ -1086,7 +1125,7 @@ static int src_next(ULONG *it, struct fm_entry *e, char *path, int backward) {
 				q += strlen(q) + 1;
 			(*it)++;
 			if (strlen(q) >= FM_MAX_PATH)
-				return -1;
+				return FM_ERR_LONG;
 			memcpy(path, q, strlen(q) + 1);
 			if (entry_of(path, e))
 				return 1;
@@ -1103,11 +1142,13 @@ static int src_next(ULONG *it, struct fm_entry *e, char *path, int backward) {
 	if (backward) {
 		if (!fm_pane_prev_selected(it, e))
 			return 0;
-		return fm_pane_item_path(*it, path) == 0 ? 1 : -1;
+		r = fm_pane_item_path(*it, path);
+		return r ? r : 1;
 	}
 	if (!fm_pane_next_selected(it, e))
 		return 0;
-	return fm_pane_item_path(*it - 1, path) == 0 ? 1 : -1;
+	r = fm_pane_item_path(*it - 1, path);
+	return r ? r : 1;
 }
 
 // The one source entry (1 item), for dialog texts; 0 if not exactly one.
@@ -1230,6 +1271,8 @@ static int icon_of_source(const char *path) {
 	return 0;
 }
 
+static char icon_buf[FM_MAX_PATH + 6]; // an icon's path, for the next call only
+
 // The icon path of p ("p.info"); 0 if it does not fit.
 static int icon_path(const char *p, char *out) {
 	int l = (int)strlen(p);
@@ -1242,7 +1285,7 @@ static int icon_path(const char *p, char *out) {
 
 // 1 if path has an icon beside it (path.info).
 static int has_icon(const char *path) {
-	static char ip[FM_MAX_PATH + 6];
+	char *const ip = icon_buf;
 	const struct fm_provider_ops *p;
 	struct fm_entry e;
 	return !ends_with_ci(path, ".info") && icon_path(path, ip)
@@ -1250,7 +1293,7 @@ static int has_icon(const char *path) {
 }
 
 static int icon_delete(const char *path, struct fm_progress *pr) {
-	static char ip[FM_MAX_PATH + 6];
+	char *const ip = icon_buf;
 	if (!has_icon(path) || !icon_path(path, ip))
 		return 0;
 	return fm_op_delete(ip, 0, pr);
@@ -1326,7 +1369,7 @@ static int count_entry(struct fm_progress *pr, const char *path,
 		b = t.bytes;
 	}
 	{ // its icon travels along: its bytes count too (icon-pairs)
-		static char ip[FM_MAX_PATH + 6];
+		char *const ip = icon_buf;
 		const struct fm_provider_ops *ip_p;
 		struct fm_entry ie;
 		if (!ends_with_ci(path, ".info") && icon_path(path, ip)
@@ -1372,6 +1415,8 @@ static int clash_all;               // the answer for the rest, 0 = ask
 static char clash_last[FM_MAX_PATH]; // the last path asked about
 static int clash_last_a;            // and its answer
 
+static const char no_memory_text[] = "Not enough memory to open the window";
+
 static void clash_reset(struct fm_progress *pr) {
 	clash_all = clash_last_a = 0;
 	clash_last[0] = 0;
@@ -1401,6 +1446,10 @@ static int ui_clash(struct fm_progress *p, const char *dst,
 	busy(0);
 	a = fm_ask_replace(win, dst, src, old, &all);
 	busy(1);
+	if (a == FM_CLASH_NOMEM) {
+		fm_dialog_no_memory(); // the command's own message says so
+		return a;
+	}
 	if (l < FM_MAX_PATH)
 		memcpy(clash_last, dst, (unsigned long)l + 1);
 	clash_last_a = a;
@@ -1423,7 +1472,8 @@ static void snap(struct fm_progress *pr, ULONG k) {
 
 static void run_batch(int move, const char *dest_dir, const char *title,
 		      const char *verb, const char *created) {
-	static char src[FM_MAX_PATH], dst[FM_MAX_PATH];
+	USES(leaf);
+	char *const src = leaf[0], *const dst = leaf[1];
 	struct fm_progress pr;
 	struct fm_entry e;
 	int backward = move && !tsrc[0] && !slist;
@@ -1435,6 +1485,7 @@ static void run_batch(int move, const char *dest_dir, const char *title,
 
 	busy(1);
 	fm_progress_begin(&pr, win, title, 0, 0);
+	fm_op_names_reset();
 	clash_reset(&pr);
 	pr.clash = ui_clash;
 	if (count_sources(&pr, &items, &bytes))
@@ -1446,10 +1497,13 @@ static void run_batch(int move, const char *dest_dir, const char *title,
 		k++;
 		// The item's own path: in search results it may live anywhere
 		// below the search root.
-		if (r < 0 || fm_path_join(dst, dest_dir, (const char *)e.name)) {
-			err = FM_ERR_NOMEM;
+		if (r < 0)
+			err = r;
+		else
+			err = fm_op_dest(src, dest_dir, (const char *)e.name,
+					 dst, &pr);
+		if (err)
 			break;
-		}
 		if (icon_of_source(src)) { // it goes (or went) with its object:
 			paired++;          // one item with it, not one of its own
 			snap(&pr, fk);
@@ -1493,6 +1547,7 @@ static void run_batch(int move, const char *dest_dir, const char *title,
 		snap(&pr, fk);
 	}
 	bcnt_free();
+	fm_op_names_reset();
 	ferr = fm_op_flush(dest_dir);
 	if (!err)
 		err = ferr;
@@ -1509,6 +1564,7 @@ static void run_batch(int move, const char *dest_dir, const char *title,
 		report2(verb, done, total - paired, err, skipped, skip_err);
 	else
 		report(verb, done, total - paired, err, 0);
+	report_names(done ? pr.shortened : 0);
 	report_comments(pr.comments_lost);
 	after_op();
 }
@@ -1521,7 +1577,9 @@ static void run_transfer(int move, const char *dest_dir) {
 // Delete the selection (confirmed first). An item whose d bit is clear is
 // reported and only deleted if the user says so (spec: no silent failure).
 static void run_delete(void) {
-	static char path[FM_MAX_PATH], line[48];
+	USES(leaf);
+	char *const path = leaf[0];
+	static char line[64];
 	struct fm_progress pr;
 	struct fm_entry e;
 	ULONG idx = tsrc[0] ? 0 : fm_pane_count(), done = 0, skipped = 0, k = 0;
@@ -1532,7 +1590,7 @@ static void run_delete(void) {
 	if (total == 1 && src_single(&e)) {
 		ULONG it = 0;
 		n = fm_bs("'");
-		n = fm_bs((const char *)e.name);
+		n = fm_bname((const char *)e.name, 30);
 		// "Delete 'Foo' and its icon?" (icon-pairs)
 		n = fm_bs(src_next(&it, &e, path, 0) == 1 && has_icon(path)
 				  ? "' and its icon?" : "'?");
@@ -1556,7 +1614,7 @@ static void run_delete(void) {
 		ULONG fk = tsrc[0] || slist ? k : total - 1 - k;
 		k++;
 		if (r < 0 || !cmd_disk_same()) {
-			err = r < 0 ? FM_ERR_NOMEM : FM_ERR_DISK;
+			err = r < 0 ? r : FM_ERR_DISK;
 			break;
 		}
 		if (icon_of_source(path)) { // one item with its object:
@@ -1570,12 +1628,14 @@ static void run_delete(void) {
 		err = fm_op_delete(path, 0, &pr);
 		if (err == FM_ERR_PROT) {
 			n = (fm_bat(line, sizeof(line)), fm_bs("'"));
-			n = fm_bs(fm_op_failed_item());
+			n = fm_bname(fm_op_failed_item(), 44);
 			n = fm_bs("'");
 			if (fm_confirm(win, line,
 				       "is protected from deletion (d bit).",
 				       "Delete anyway", "Skip"))
 				err = fm_op_delete(path, 1, &pr);
+			else if (fm_dialog_no_memory()) // not asked
+				err = FM_ERR_NOMEM;
 			else {
 				skipped++;
 				err = 0;
@@ -1587,8 +1647,8 @@ static void run_delete(void) {
 		// Its icon goes too (icon-pairs), even if its d bit is clear:
 		// the object was deleted, an icon on its own would be left over.
 		if ((err = icon_delete(path, &pr)) == FM_ERR_PROT) {
-			static char ip[FM_MAX_PATH + 6];
-			err = icon_path(path, ip) ? fm_op_delete(ip, 1, &pr) : 0;
+			err = icon_path(path, icon_buf)
+			      ? fm_op_delete(icon_buf, 1, &pr) : 0;
 		}
 		if (err)
 			break;
@@ -1605,12 +1665,12 @@ static void run_delete(void) {
 
 // Rename the computer root (the name is kept in FileManager.prefs).
 static void rename_computer(void) {
-	static char name[FM_MAX_NAME];
+	static char name[FM_VOL_NAME];
 	int err, n;
 
-	memcpy(name, fm_prefs_computer_name(), FM_MAX_NAME);
+	memcpy(name, fm_prefs_computer_name(), FM_VOL_NAME);
 	if (!fm_ask_string(win, "Rename", "New name for the computer:", name,
-			   FM_MAX_NAME))
+			   FM_VOL_NAME))
 		return;
 	err = fm_prefs_set_computer_name(name);
 	fm_tree_set_root_name(fm_prefs_computer_name());
@@ -1625,8 +1685,26 @@ static void rename_computer(void) {
 	draw_status();
 }
 
+// A typed name is longer than the disk of dir takes: say so. AmigaDOS would
+// cut it (change memory-and-long-names).
+static int name_too_long(const char *dir, const char *name, int with_icon) {
+	int n = (int)strlen(name), max;
+	if (n + (with_icon ? 5 : 0) <= 30)
+		return 0;
+	max = fm_op_name_max(dir);
+	fm_op_names_reset(); // (the disk may be another one next time)
+	if (max <= 0 || n + (with_icon ? 5 : 0) <= max)
+		return 0;
+	(fm_bat(op_msg, sizeof(op_msg)), fm_bs("Name too long: this disk takes "));
+	fm_bn(max - (with_icon ? 5 : 0));
+	fm_bs(with_icon ? " characters, as it has an icon" : " characters");
+	return 1;
+}
+
 static void cmd_rename(void) {
-	static char from[FM_MAX_PATH], to[FM_MAX_PATH], name[FM_MAX_NAME];
+	USES(leaf);
+	char *const from = leaf[0], *const to = leaf[1];
+	static char name[FM_MAX_NAME];
 	struct fm_entry e;
 	int err, i;
 
@@ -1638,8 +1716,13 @@ static void cmd_rename(void) {
 		rename_computer();
 		return;
 	}
-	if (!src_single(&e) || src_next(&idx, &e, from, 0) != 1)
+	if (!src_single(&e))
 		return;
+	if ((i = src_next(&idx, &e, from, 0)) != 1) {
+		if (i < 0)
+			say_error("Rename", i);
+		return;
+	}
 	for (i = 0; i < FM_MAX_NAME - 1 && e.name[i]; i++)
 		name[i] = (char)e.name[i];
 	name[i] = 0;
@@ -1654,8 +1737,12 @@ static void cmd_rename(void) {
 			break;
 	memcpy(to, from, (unsigned long)cut);
 	to[cut] = 0;
-	if (fm_path_join(to, to, name))
+	if (name_too_long(to, name, has_icon(from)))
 		return;
+	if ((err = fm_path_join(to, to, name)) != 0) {
+		say_error("Rename", err);
+		return;
+	}
 	err = cmd_disk_same() ? fm_op_rename(from, to) : FM_ERR_DISK;
 	if (!err && (err = icon_rename(from, to)) != 0)
 		// the icon could not follow (e.g. one of the new name is there):
@@ -1666,15 +1753,21 @@ static void cmd_rename(void) {
 }
 
 static void cmd_newdir(void) {
-	static char path[FM_MAX_PATH], name[FM_MAX_NAME];
+	USES(leaf);
+	char *const path = leaf[0];
+	static char name[FM_MAX_NAME];
 	int err;
 
 	memcpy(name, "Unnamed", 8);
 	if (!fm_ask_string(win, "New Drawer", "Name of the new drawer:", name,
 			   FM_MAX_NAME) || !cmd_resync())
 		return;
-	if (fm_path_join(path, dest_dir(), name))
+	if (name_too_long(dest_dir(), name, 0))
 		return;
+	if ((err = fm_path_join(path, dest_dir(), name)) != 0) {
+		say_error("New Drawer", err);
+		return;
+	}
 	err = cmd_disk_same() ? fm_op_mkdir(path) : FM_ERR_DISK;
 	report("Created", err ? 0 : 1, 1, err, 0);
 	after_op();
@@ -1684,7 +1777,9 @@ static void cmd_newdir(void) {
 // selected entry's bits; on OK only the bits the user changed are applied
 // to every selected entry, so each keeps its other bits (lossless).
 static void cmd_attrs(void) {
-	static char path[FM_MAX_PATH], what[40];
+	USES(leaf);
+	char *const path = leaf[0];
+	static char what[40];
 	const struct fm_provider_ops *p = fm_provider_for_path(cur_path);
 	struct fm_entry e;
 	ULONG idx = 0, total = fm_pane_selected_count(), done = 0;
@@ -1698,7 +1793,7 @@ static void cmd_attrs(void) {
 	if (!fm_pane_next_selected(&idx, &e))
 		return;
 	if (total == 1)
-		n = (fm_bat(what, sizeof(what)), fm_bs((const char *)e.name));
+		n = (fm_bat(what, sizeof(what)), fm_bname((const char *)e.name, 30));
 	else {
 		n = (fm_bat(what, sizeof(what)), fm_bn((LONG)total));
 		n = fm_bs(" items (shown: first)");
@@ -1717,9 +1812,10 @@ static void cmd_attrs(void) {
 	idx = 0;
 	while (fm_pane_next_selected(&idx, &e)) {
 		int r;
-		if (fm_pane_item_path(idx - 1, path)) {
-			err = FM_ERR_NOMEM;
-			break;
+		if ((r = fm_pane_item_path(idx - 1, path)) != 0) {
+			failed++;
+			fail_err = r;
+			continue;
 		}
 		r = cmd_disk_same() ? p->set_prot(path, changed, after, ~after)
 				    : FM_ERR_DISK;
@@ -1739,7 +1835,8 @@ static void cmd_attrs(void) {
 // those entries into the current directory and re-applies the stored bits.
 
 static void cmd_clip_put(int op) {
-	static char dir[FM_MAX_PATH], ipath[FM_MAX_PATH];
+	USES(leaf);
+	char *const dir = leaf[0], *const ipath = leaf[1];
 	const struct fm_provider_ops *p;
 	struct fm_clip_head h;
 	struct fm_clip_entry ce;
@@ -1762,10 +1859,14 @@ static void cmd_clip_put(int op) {
 	for (i = 0; dir[i] && i < FM_MAX_PATH - 1; i++)
 		h.dir[i] = dir[i];
 	h.disk = fm_tree_path_id(dir);
-	while (src_next(&idx, &e, ipath, 0) > 0) { // sizes first: IFF lengths
+	while ((err = src_next(&idx, &e, ipath, 0)) > 0) { // sizes first: IFF
 		h.count++;
 		h.bytes += e.size;
 		records += fm_clip_record_size((const char *)e.name);
+	}
+	if (err < 0) { // one of them could not be found again by Paste
+		say_error("Clipboard", err);
+		return;
 	}
 	err = fm_clip_write_begin(&h, records);
 	idx = 0;
@@ -1816,8 +1917,9 @@ static int clip_icon_of_entry(const char *name) {
 }
 
 static void cmd_paste(void) {
-	static char src[FM_MAX_PATH], dst[FM_MAX_PATH];
-	static char from[FM_MAX_PATH], to[FM_MAX_PATH];
+	USES(leaf);
+	char *const src = leaf[0], *const dst = leaf[1];
+	char *const from = leaf[2], *const to = leaf[3];
 	const struct fm_provider_ops *pd = fm_provider_for_path(dest_dir());
 	ULONG to_disk = fm_tree_path_id(dest_dir());
 	struct fm_clip_head h;
@@ -1847,12 +1949,13 @@ static void cmd_paste(void) {
 	busy(1);
 	fm_progress_begin(&pr, win, h.op == FM_CLIP_CUT ? "Moving" : "Pasting",
 			  0, 0);
+	fm_op_names_reset();
 	clash_reset(&pr);
 	pr.clash = ui_clash;
 	{ // counting pass over the clip's entries, then read them again
 		ULONG items = 0, bytes = 0;
 		bcnt_start(h.count);
-		clip_names_cap = h.count * FM_MAX_NAME;
+		clip_names_cap = fm_clip_records();
 		clip_names = clip_names_cap ? fm_mem_alloc(clip_names_cap) : 0;
 		clip_names_len = 0;
 		for (i = 0; i < h.count && !err; i++) {
@@ -1891,11 +1994,11 @@ static void cmd_paste(void) {
 			err = FM_ERR_DISK;
 			break;
 		}
-		if (fm_path_join(src, from, ce.name)
-			|| fm_path_join(dst, to, ce.name)) {
-			err = FM_ERR_NOMEM;
+		err = fm_path_join(src, from, ce.name);
+		if (!err)
+			err = fm_op_dest(src, to, ce.name, dst, &pr);
+		if (err)
 			break;
-		}
 		if (clip_icon_of_entry(ce.name)) { // goes with its object:
 			paired++;                  // one item with it
 			snap(&pr, i);
@@ -1937,6 +2040,7 @@ static void cmd_paste(void) {
 	if (clip_names)
 		fm_mem_free(clip_names, clip_names_cap);
 	clip_names = 0;
+	fm_op_names_reset();
 	fm_clip_read_end();
 	{
 		int ferr = fm_op_flush(to); // archives: write the index
@@ -1954,6 +2058,7 @@ static void cmd_paste(void) {
 		fm_clip_clear(); // the entries have moved: the clip is spent
 	report2(h.op == FM_CLIP_CUT ? "Moved" : "Pasted", done, h.count - paired,
 		err, skipped, skip_err);
+	report_names(done ? pr.shortened : 0);
 	report_comments(pr.comments_lost);
 	after_op();
 }
@@ -2396,12 +2501,12 @@ static int banding;    // a rubber-band selection is in progress
 // the missing disk ("Please insert volume ..."). Not during a drag, band
 // or divider move: the check waits until it ends.
 static int vol_pending;
-static char fmt_select[FM_MAX_NAME]; // a formatted volume to show (Format)
+static char fmt_select[FM_VOL_NAME]; // a formatted volume to show (Format)
 static char fmt_drive[FM_MAX_DEV];   // ... and its drive
 
 // Returns what merge_volumes says (0 = nothing changed).
 static int volume_check(void) {
-	static char added[FM_MAX_NAME], removed[FM_MAX_NAME];
+	static char added[FM_VOL_NAME], removed[FM_VOL_NAME];
 	int r;
 
 	if (dragging || banding || splitting) {
@@ -2679,7 +2784,8 @@ static void modal(int on);
 
 // The selection's full paths, NUL-separated, to another instance.
 static void send_selection(int to, WORD sx, WORD sy, UWORD qual) {
-	static char path[FM_MAX_PATH];
+	USES(leaf);
+	char *const path = leaf[0];
 	struct fm_entry e;
 	ULONG idx = 0, size = 0;
 	UWORD count = 0;
@@ -2728,7 +2834,8 @@ static void send_selection(int to, WORD sx, WORD sy, UWORD qual) {
 static void receive_drop(WORD x, WORD y, UWORD count, const char *paths,
 			 UWORD qual, int from, int wb) {
 	int move;
-	static char dest[FM_MAX_PATH];
+	USES(outer);
+	char *const dest = outer[0], *const from_dir = outer[1];
 	struct fm_entry e;
 	const struct fm_provider_ops *p;
 	UWORD node;
@@ -2761,7 +2868,6 @@ static void receive_drop(WORD x, WORD y, UWORD count, const char *paths,
 		return;
 	}
 	{ // dropped where they already are: nothing to do
-		static char from_dir[FM_MAX_PATH];
 		parent_of(paths, from_dir);
 		cmd_begin(from_dir);
 		if (fm_path_same(from_dir, dest)) {
@@ -2788,7 +2894,8 @@ static void receive_drop(WORD x, WORD y, UWORD count, const char *paths,
 }
 
 static void drag_drop(WORD mx, WORD my, UWORD qual) {
-	static char dest[FM_MAX_PATH], first[FM_MAX_PATH];
+	USES(outer);
+	char *const dest = outer[0], *const first = outer[1];
 	struct dkey k;
 	const char *why = "";
 	struct fm_entry e;
@@ -2840,14 +2947,15 @@ static char last_dest[FM_MAX_PATH];
 static ULONG last_dest_disk;
 
 static void cmd_copy_to(int move) {
-	static char what[64], dest[FM_MAX_PATH];
+	USES(outer);
+	char *const dest = outer[0], *const from = outer[1];
+	static char what[64];
 	struct fm_entry e;
 	int n, r;
 
-	static char from[FM_MAX_PATH];
 	n = (fm_bat(what, sizeof(what)), fm_bs(move ? "Move " : "Copy "));
 	if (src_single(&e))
-		n = fm_bs((const char *)e.name);
+		n = fm_bname((const char *)e.name, 38);
 	else {
 		n = fm_bn((LONG)src_count());
 		n = fm_bs(" items");
@@ -2859,9 +2967,7 @@ static void cmd_copy_to(int move) {
 	r = fm_pick_drawer(win, move ? "Move To" : "Copy To", what,
 			   move ? "Move" : "Copy", dest);
 	op_msg[0] = 0;
-	if (r < 0) {
-		(fm_bat(op_msg, sizeof(op_msg)), fm_bs("Not enough memory for the list"));
-	} else if (r > 0) {
+	if (r > 0) { // (below 0: no memory for it)
 		memcpy(last_dest, dest, FM_MAX_PATH);
 		last_dest_disk = fm_volume_id(dest);
 		if (!cmd_resync()
@@ -3012,7 +3118,8 @@ static void open_drawer(const char *path) {
 }
 
 static void run_for(const char *path, const char *cmd) {
-	static char dir[FM_MAX_PATH];
+	USES(leaf);
+	char *const dir = leaf[0];
 	int cut, err, n;
 	// The program starts in the file's drawer.
 	for (cut = (int)strlen(path); cut > 0; cut--)
@@ -3028,15 +3135,20 @@ static void run_for(const char *path, const char *cmd) {
 }
 
 static void cmd_open(void) {
-	static char path[FM_MAX_PATH], cmd[2 * FM_MAX_PATH], with[FM_MAX_PATH];
-	static char q[FM_MAX_PATH + 4], ipath[FM_MAX_PATH];
+	USES(outer);
+	char *const path = outer[0], *const ipath = outer[1];
+	static char cmd[2 * FM_MAX_PATH], with[FM_MAX_PATH], q[FM_MAX_PATH + 4];
 	const char *lp = path; // the path whose icon counts
 	struct fm_entry e;
 	ULONG idx = 0;
 	int a, n;
 
-	if (!fm_pane_next_selected(&idx, &e) || fm_pane_item_path(idx - 1, path))
+	if (!fm_pane_next_selected(&idx, &e))
 		return;
+	if ((a = fm_pane_item_path(idx - 1, path)) != 0) {
+		say_error("Open", a);
+		return;
+	}
 	if (e.is_dir) {
 		open_drawer(path);
 		return;
@@ -3135,7 +3247,9 @@ static void cmd_open(void) {
 // hint use the extension that provider declares (archive_ext).
 
 static void cmd_pack(int slot) {
-	static char name[FM_MAX_NAME], path[FM_MAX_PATH], file[FM_MAX_PATH];
+	USES(outer);
+	char *const path = outer[0], *const file = outer[1];
+	static char name[FM_MAX_NAME];
 	static char prompt[40], hint[48], title[24];
 	const struct fm_provider_ops *p = fm_provider_archiver(slot);
 	const char *ext = p ? p->archive_ext : 0;
@@ -3158,6 +3272,8 @@ static void cmd_pack(int slot) {
 	n = fm_bs(ext);
 	fm_bs("):");
 	if (!fm_ask_string(win, title, prompt, name, FM_MAX_NAME))
+		return;
+	if (name_too_long(cur_path, name, 0))
 		return;
 	if (fm_path_join(file, cur_path, name)) {
 		(fm_bat(op_msg, sizeof(op_msg)), fm_bs(title), fm_bs(": name too long"));
@@ -3190,15 +3306,20 @@ static void cmd_pack(int slot) {
 }
 
 static void cmd_test(void) {
-	static char path[FM_MAX_PATH];
+	USES(leaf);
+	char *const path = leaf[0];
 	struct fm_progress pr;
 	struct fm_entry e;
 	ULONG idx = 0, files = 0;
 	const char *bad;
 	int err, l, n;
 
-	if (!fm_pane_next_selected(&idx, &e) || fm_pane_item_path(idx - 1, path))
+	if (!fm_pane_next_selected(&idx, &e))
 		return;
+	if ((err = fm_pane_item_path(idx - 1, path)) != 0) {
+		say_error("Test", err);
+		return;
+	}
 	l = (int)strlen(path);
 	if (e.is_dir || !fm_provider_browsable(path) || l >= FM_MAX_PATH - 1) {
 		(fm_bat(op_msg, sizeof(op_msg)), fm_bs("Test: not an archive"));
@@ -3389,7 +3510,7 @@ static void file_type(const char *path, const struct fm_entry *e, int native,
 static void props_drive(const char *path, UWORD node);
 
 static void props_volume(const char *path) {
-	static char name[FM_MAX_NAME], vname[12][FM_MAX_NAME], line[48];
+	static char name[FM_VOL_NAME], vname[12][FM_VOL_NAME], line[48];
 	static char vdev[12][FM_MAX_DEV];
 	const struct fm_provider_ops *p = fm_provider_for_path(path);
 	ULONG free_kb = 0, total_kb = 0, used, vid[12];
@@ -3505,16 +3626,19 @@ static void note_end(const char *path) {
 }
 
 static void props_file(const char *path, const struct fm_entry *e) {
-	static char tool[FM_MAX_PATH], line[80], loc[FM_MAX_PATH];
+	USES(leaf);
+	char *const tool = leaf[0], *const loc = leaf[1];
+	static char line[80];
 	const struct fm_provider_ops *p = fm_provider_for_path(path);
 	int native = p && (p->attributes & FM_ATTR_NATIVE);
 	int arch = fm_provider_browsable(path);
-	int icon = native ? fm_assoc_info(path, tool, sizeof(tool)) : FM_ASSOC_NONE;
+	int icon = native ? fm_assoc_info(path, tool, FM_MAX_PATH) : FM_ASSOC_NONE;
 
 	if (!fm_card_open(win, "Properties", note_begin(path)))
 		return;
 	note_draw();
-	fm_card_line(0, "Name:", (const char *)e->name);
+	(fm_bat(line, sizeof(line)), fm_bname((const char *)e->name, 32));
+	fm_card_line(0, "Name:", line);
 	file_type(path, e, native, icon, line, sizeof(line));
 	fm_card_line(1, "Type:", line);
 	if (arch)
@@ -3551,7 +3675,9 @@ static void props_file(const char *path, const struct fm_entry *e) {
 
 // Drawer (one) or a selection of several items: totals counted live.
 static void props_many(const char *path, const struct fm_entry *e, int multi) {
-	static char line[64], loc[FM_MAX_PATH], root[FM_MAX_PATH];
+	USES(leaf);
+	char *const loc = leaf[0], *const root = leaf[1];
+	static char line[64];
 	struct fm_tally t;
 	struct fm_entry se;
 	ULONG idx = 0, sel_files = 0, sel_dirs = 0, last_files = (ULONG)-1;
@@ -3572,7 +3698,8 @@ static void props_many(const char *path, const struct fm_entry *e, int multi) {
 		fm_card_line(0, "Selected:", line);
 		fm_card_line(2, "Location:", cur_path);
 	} else {
-		fm_card_line(0, "Name:", (const char *)e->name);
+		(fm_bat(line, sizeof(line)), fm_bname((const char *)e->name, 32));
+		fm_card_line(0, "Name:", line);
 		fm_card_line(1, "Type:", "Drawer");
 		parent_of(path, loc);
 		fm_card_line(2, "Location:", loc);
@@ -3591,9 +3718,11 @@ static void props_many(const char *path, const struct fm_entry *e, int multi) {
 					more = 0;
 				else
 					memcpy(root, path, FM_MAX_PATH);
-			} else if (!fm_pane_next_selected(&idx, &se)
-				   || fm_pane_item_path(idx - 1, root)) {
+			} else if (!fm_pane_next_selected(&idx, &se)) {
 				more = 0;
+			} else if (fm_pane_item_path(idx - 1, root)) {
+				t.partial = 1; // it cannot be reached
+				continue;
 			} else if ((restat(root, &se), !se.is_dir)) {
 				sel_files++;
 				t.bytes += se.size;
@@ -3775,7 +3904,8 @@ static void cmd_keys(void) {
 
 static void cmd_props(void) {
 	busy(1); // reading what the card shows (off at its fm_card_wait)
-	static char path[FM_MAX_PATH];
+	USES(outer);
+	char *const path = outer[0];
 	struct fm_entry e;
 	ULONG idx = 0;
 	int l;
@@ -3785,9 +3915,12 @@ static void cmd_props(void) {
 	if (state.selected > 1) {
 		props_many(cur_path, &e, 1);
 	} else if (state.selected == 1) {
-		if (!fm_pane_next_selected(&idx, &e)
-		    || fm_pane_item_path(idx - 1, path))
+		if (!fm_pane_next_selected(&idx, &e))
 			return;
+		if ((l = fm_pane_item_path(idx - 1, path)) != 0) {
+			say_error("Properties", l);
+			return;
+		}
 		l = (int)strlen(path);
 		if (fm_tree_path_disk(path)) { // "DF1: (No disk)"
 			props_drive(path, FM_TREE_NO_NODE);
@@ -3980,7 +4113,7 @@ static void cmd_diskcopy(UWORD node) {
 					fm_bs(fm_disk_state_text(r[j].state));
 					fm_bs(")");
 				} else {
-					static char vn[FM_MAX_NAME];
+					static char vn[FM_VOL_NAME];
 					fm_bs(fm_volume_name(names[i], vn) ? vn : r[j].name);
 				}
 				break;
@@ -4077,7 +4210,7 @@ static int fmt_step(void *user, ULONG done, ULONG total, int verifying) {
 
 // The boot disk is in dev's drive: say so (op_msg) and return 1.
 static int fmt_refuse_boot(const struct fm_drive_dev *fd, const char *dev) {
-	static char vol[FM_MAX_NAME];
+	static char vol[FM_VOL_NAME];
 	if (!fm_doslist_boot_disk(fd->handler, vol))
 		return 0;
 	(fm_bat(op_msg, sizeof(op_msg)), fm_bs("Format: "), fm_bs(dev),
@@ -4093,7 +4226,7 @@ static void cmd_format(UWORD node) {
 	static const char *const dos_names[6] = {
 		"OFS", "FFS", "OFS International", "FFS International",
 		"OFS Dir cache", "FFS Dir cache" };
-	static char vol[FM_MAX_NAME], name[32], drive[48], typed[32], l1[64],
+	static char vol[FM_VOL_NAME], name[32], drive[48], typed[32], l1[64],
 		l2[64], other[16];
 	static const char *tn[6];
 	static ULONG tv[6];
@@ -4101,7 +4234,7 @@ static void cmd_format(UWORD node) {
 	static struct fm_drive_dev fd;
 	char dev[FM_MAX_DEV];
 	struct fm_fmt_ui u;
-	static char vol_loc[FM_MAX_NAME]; // what paths on it start with
+	static char vol_loc[FM_VOL_NAME]; // what paths on it start with
 	int dosv = DOSBase->dl_lib.lib_Version, n = 0, i, t = 0, quick,
 	    verify = 1, boot = 0, err, nr, has_vol = 0, state = FM_DISK_NONE;
 
@@ -4141,9 +4274,9 @@ static void cmd_format(UWORD node) {
 		if (fm_name_cmp(r[i].dev, dev) == 0) {
 			state = r[i].state;
 			if (state == FM_DISK_OK) {
-				memcpy(vol_loc, r[i].name, FM_MAX_NAME);
+				memcpy(vol_loc, r[i].name, FM_VOL_NAME);
 				if (!fm_volume_name(dev, vol))
-					memcpy(vol, r[i].name, FM_MAX_NAME);
+					memcpy(vol, r[i].name, FM_VOL_NAME);
 				has_vol = 1;
 			}
 			break;
@@ -4266,9 +4399,9 @@ static int tree_menu(WORD mx, WORD my) {
 
 // A drive without a usable disk: what it is and why it shows no contents.
 static void props_drive(const char *path, UWORD node) {
-	static char dev[FM_MAX_NAME], name[FM_MAX_NAME + 1];
+	static char dev[FM_VOL_NAME], name[FM_VOL_NAME + 1];
 	int i, kind;
-	for (i = 0; path[i] && path[i] != ':' && i < FM_MAX_NAME - 1; i++)
+	for (i = 0; path[i] && path[i] != ':' && i < FM_VOL_NAME - 1; i++)
 		dev[i] = name[i] = path[i]; // "DF1: (No disk)" -> "DF1"
 	dev[i] = 0;
 	name[i++] = ':';
@@ -4479,6 +4612,10 @@ static void cmd_find(void) {
 		return;
 	recurse = fm_confirm(win, "Search the drawers inside it too?", 0,
 			     "Yes", "No");
+	if (!recurse && fm_dialog_no_memory()) {
+		(fm_bat(op_msg, sizeof(op_msg)), fm_bs(no_memory_text));
+		return;
+	}
 	fm_pane_results_begin(cur_path);
 	state.selected = 0;
 	err = fm_find_start(cur_path, pattern, recurse);
@@ -5119,6 +5256,7 @@ int fm_ui_run(void) {
 	while (!quit) {
 		struct IntuiMessage *msg;
 		fm_sys_sample(); // task 7.3: chip low-water mark
+		fm_provider_idle(); // the last command is over
 		// While a listing streams in, poll for input between batches of
 		// entries instead of sleeping, so the window stays usable.
 		// Sleep until the window or another File Manager (a drop)
@@ -5411,6 +5549,10 @@ int fm_ui_run(void) {
 			while (!quit && fm_wb_next_drop(&dx, &dy, &dn, &dp, &dq))
 				receive_drop(dx, dy, dn, dp, dq, 0, 1);
 		}
+		if (fm_dialog_no_memory()) {
+			(fm_bat(op_msg, sizeof(op_msg)), fm_bs(no_memory_text));
+			draw_status();
+		}
 		busy(0); // (any tree work above is done; loading keeps it)
 		if (!quit && fm_pane_loading()) {
 			fm_pane_step();
@@ -5449,7 +5591,8 @@ int fm_ui_run(void) {
 	fm_clip_shutdown();
 	fm_icons_free(); // (before icon.library closes)
 	fm_assoc_shutdown();
-	fm_prefs_flush(); // folder views and the divider, if they changed
+	fm_prefs_flush(); // (then nothing asks for them again)
+	fm_prefs_free(); // folder views and the divider, if they changed
 	fm_busy_free();
 	fm_dragimg_free();
 	fm_volwatch_close();

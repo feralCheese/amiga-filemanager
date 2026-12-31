@@ -1,0 +1,43 @@
+w 300
+m 300 32
+c
+w 10
+k A-l
+n 40 bs
+t LONG:two
+k ret
+w 130
+m 271 108
+w 5
+d
+m 200 200
+m 60 298
+s
+u
+w 100
+s
+k A-l
+n 40 bs
+t LONG:one
+k ret
+w 130
+m 271 108
+c
+w 10
+k A-c
+w 40
+s
+k A-q
+w 60
+m 300 32
+c
+w 10
+k A-l
+n 40 bs
+t LONG:big
+k ret
+w 130
+k A-v
+w 90
+s
+k A-q

@@ -57,7 +57,7 @@ static int native(const char *dir) {
 // NewCLI is a disk command on KS1.3: C: first, then c/NewCLI on each
 // mounted volume (covers a boot disk without it, e.g. our test floppy).
 static int find_newcli(char *out) {
-	static char vname[MAX_VOLUMES][FM_MAX_NAME];
+	static char vname[MAX_VOLUMES][FM_VOL_NAME];
 	static char vdev[MAX_VOLUMES][FM_MAX_DEV];
 	ULONG vid[MAX_VOLUMES];
 	int n, i;

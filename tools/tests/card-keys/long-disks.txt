@@ -1,0 +1,41 @@
+w 60
+k A-l
+n 40 bs
+t LONG:all
+k ret
+w 130
+k A-a
+w 10
+k A-c
+w 20
+k A-l
+n 40 bs
+t FFS:
+k ret
+w 100
+k A-v
+w 200
+s
+k A-n
+w 20
+n 8 bs
+t a_name_of_exactly_forty_characters_12345
+k ret
+w 30
+s
+k A-l
+n 40 bs
+t LNFS:
+k ret
+w 100
+k A-v
+w 200
+s
+k A-n
+w 20
+n 8 bs
+t a_name_of_exactly_forty_characters_12345
+k ret
+w 60
+s
+k A-q

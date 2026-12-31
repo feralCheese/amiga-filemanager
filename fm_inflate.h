@@ -2,9 +2,10 @@
 // (task 6.2). Format-neutral: the caller supplies compressed bytes through
 // a callback and pulls decompressed bytes in any amounts.
 //
-// Memory (design D5): one 32K history window, the Huffman tables and a
-// 512-byte input buffer, carved once from FM_POOL_ARCHIVE. Hence one
-// stream at a time: begin() refuses a second one with FM_ERR_INUSE.
+// Memory: one 32K history window and a 512-byte input buffer, taken by the
+// first begin() and kept until fm_inflate_release() (change memory-and-
+// long-names), so that a command does not lose them between two entries.
+// One stream at a time: begin() refuses a second one with FM_ERR_INUSE.
 // Decoding is canonical-Huffman bit by bit (zlib's puff approach): small
 // tables, no table-building cost per block; speed is tuned in 7.3 if the
 // measurements ask for it.
@@ -16,19 +17,17 @@
 // of the compressed data, <0 = FM_ERR_* (passed on by fm_inflate_read).
 typedef LONG (*fm_inflate_input)(void *ctx, UBYTE *buf, ULONG max);
 
-// Carve the window and tables from FM_POOL_ARCHIVE (call once at startup,
-// after fm_pool_init). Returns 1 if inflating is available.
-int fm_inflate_init(void);
+// Give the memory back, unless a stream is open: the command is over.
+void fm_inflate_release(void);
 
-// Start a stream. 0, FM_ERR_INUSE (another stream is open) or FM_ERR_NOMEM
-// (no window: the archive pool could not be allocated).
+// Start a stream. 0, FM_ERR_INUSE (another stream is open) or FM_ERR_NOMEM.
 int fm_inflate_begin(fm_inflate_input in, void *ctx);
 
 // Up to len decompressed bytes into out: >0 count, 0 = end of the stream,
 // <0 = FM_ERR_BADARCHIVE for invalid data (or the input's error).
 LONG fm_inflate_read(UBYTE *out, ULONG len);
 
-// Finish (or abandon) the stream; frees the window for the next one.
+// Finish (or abandon) the stream; the window is there for the next one.
 void fm_inflate_end(void);
 
 // DEFLATE length/distance tables (RFC 1951 3.2.5), shared with fm_deflate:

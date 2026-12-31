@@ -11,6 +11,7 @@
 #include "fm_ops.h"
 #include "fm_sys.h"
 #include "fm_icons.h"
+#include "fm_name.h"
 
 #include <intuition/intuition.h>
 #include <graphics/gfxbase.h>
@@ -53,7 +54,7 @@ static UBYTE pen_dark = 2;
 #define MAX_SEL 4096
 
 struct pentry {
-	char name[FM_MAX_NAME];
+	struct fm_kname name; // read it with NM()
 	ULONG size;
 	ULONG prot;
 	UWORD year;
@@ -63,6 +64,9 @@ struct pentry {
 	UWORD dir;   // search results: offset of its directory in dirpool,
 		     // NO_DIR otherwise (task 5.2)
 };
+
+#define NM(p) fm_name_of(&(p)->name)
+static struct fm_names long_names; // of the entries in the cache
 
 #define NO_DIR 0xFFFF
 // pentry.flags: bits 0-2 are scratch while sorting (selection, cursor,
@@ -161,7 +165,7 @@ static WORD cell_w(void) {
 	case FM_VIEW_ICONS:
 		return (WORD)(ICON_COLS_CH * fw);
 	case FM_VIEW_LIST:
-		return (WORD)((FM_MAX_NAME / 2 + 2) * fw); // 18 chars
+		return (WORD)(18 * fw);
 	case FM_VIEW_LARGE: { // the image area and a label of ~13 chars
 		WORD w = (WORD)(13 * fw);
 		return w > FM_ICON_AREA_W + 8 ? w : (WORD)(FM_ICON_AREA_W + 8);
@@ -220,14 +224,11 @@ int fm_pane_error(void) { return error; }
 
 static void store(ULONG index, const struct fm_entry *e) {
 	struct pentry *p;
-	int i;
 
 	if (index < cache_base || index - cache_base >= cap)
 		return;
 	p = &cache[index - cache_base];
-	for (i = 0; i < FM_MAX_NAME - 1 && e->name[i]; i++)
-		p->name[i] = (char)e->name[i];
-	p->name[i] = 0;
+	fm_name_keep(&long_names, &p->name, (const char *)e->name);
 	p->size = e->size;
 	p->prot = e->prot;
 	p->year = e->year;
@@ -243,7 +244,7 @@ static void store(ULONG index, const struct fm_entry *e) {
 	// so only there, and not for search results (they live elsewhere).
 	if (fm_sys_info()->enhanced && !e->is_dir && !results_mode) {
 		static char ipath[FM_MAX_PATH];
-		if (fm_path_join(ipath, path, p->name) == 0
+		if (fm_path_join(ipath, path, NM(p)) == 0
 		    && fm_provider_browsable(ipath))
 			p->flags = PF_ARCHIVE;
 	}
@@ -319,6 +320,7 @@ static void refill_from(ULONG base) {
 	}
 	cache_base = base;
 	cache_n = 0;
+	fm_names_free(&long_names);
 	while (prov->readdir(d, &e) > 0) {
 		if (i >= base)
 			store(i, &e);
@@ -377,7 +379,7 @@ static int entry_cmp(const struct pentry *a, const struct pentry *b) {
 		break;
 	}
 	if (r == 0)
-		r = name_cmp(a->name, b->name);
+		r = name_cmp(NM(a), NM(b));
 	return sort_rev ? -r : r;
 }
 
@@ -706,16 +708,16 @@ static int put_2(char *b, int n, int max, UBYTE v) {
 static const char *shown_name(const struct pentry *p, char *buf, int max) {
 	int n = 0, i, len;
 	if (!results_mode || p->dir == NO_DIR || !dirpool[p->dir])
-		return p->name;
+		return NM(p);
 	for (i = p->dir; dirpool[i] && n < 95; i++)
 		buf[n++] = dirpool[i];
 	buf[n++] = '/';
-	for (i = 0; p->name[i] && n < 126; i++)
-		buf[n++] = p->name[i];
+	for (i = 0; NM(p)[i] && n < 126; i++)
+		buf[n++] = NM(p)[i];
 	buf[n] = 0;
 	len = n;
 	if (max > 0 && len > max - 1)
-		return p->name; // too long with its drawer: the name alone
+		return NM(p); // too long with its drawer: the name alone
 	return buf;
 }
 
@@ -832,7 +834,7 @@ static void draw_item(ULONG index) {
 		// have transparent parts.
 		if (large || marked || was == 0xFF || (was & 4))
 			clear_rect(x, y, cw, ch);
-		if (large && fm_icons_draw(rp, p->name,
+		if (large && fm_icons_draw(rp, NM(p),
 					   (WORD)(x + (cw - FM_ICON_AREA_W) / 2),
 					   (WORD)(y + 1), sel))
 			; // the real icon (or its default)
@@ -849,16 +851,16 @@ static void draw_item(ULONG index) {
 			draw_archive_icon((WORD)(ix + 4), iy);
 		else if (p->prot & FM_PROT_SCRIPT)
 			draw_script_icon((WORD)(ix + 4), iy);
-		else if (ends_info(p->name))
+		else if (ends_info(NM(p)))
 			draw_info_icon((WORD)(ix + 4), iy);
 		else
 			draw_file_icon((WORD)(ix + 4), iy);
 		{ // centred label, clipped to the cell
-			int len = (int)strlen(p->name), c = cols - 1;
+			int len = (int)strlen(NM(p)), c = cols - 1;
 			WORD lx = x;
 			if (len < c)
 				lx = (WORD)(x + (cw - len * fw) / 2);
-			text_at(lx, (WORD)(y + ih + 3), p->name,
+			text_at(lx, (WORD)(y + ih + 3), NM(p),
 				len < c ? len : c, fg, bg);
 		}
 		SetAPen(rp, cur ? PEN_TEXT : PEN_BG); // cursor box on/off
@@ -1077,7 +1079,7 @@ static void select_wanted(void) {
 		return;
 	for (i = 0; i < count; i++) {
 		const struct pentry *e = entry_at(i);
-		if (e && fm_name_cmp(e->name, want_sel) == 0) {
+		if (e && fm_name_cmp(NM(e), want_sel) == 0) {
 			clear_sel();
 			set_sel(i, 1);
 			cursor = anchor = i;
@@ -1117,17 +1119,17 @@ int fm_pane_relist(void) {
 	relist_len = 0;
 	for (i = 0; relist_sel && i < count && i < MAX_SEL; i++) {
 		if (is_sel(i) && (e = entry_at(i)) != 0) {
-			int l = (int)strlen(e->name) + 1;
+			int l = (int)strlen(NM(e)) + 1;
 			if (relist_len + l > RELIST_NAMES)
 				break;
-			memcpy(relist_sel + relist_len, e->name, (unsigned long)l);
+			memcpy(relist_sel + relist_len, NM(e), (unsigned long)l);
 			relist_len = (UWORD)(relist_len + l);
 		}
 	}
 	e = entry_at(cursor);
 	relist_cur[0] = 0;
 	if (e)
-		memcpy(relist_cur, e->name, FM_MAX_NAME);
+		fm_append(relist_cur, 0, FM_MAX_NAME, NM(e));
 	relist_row = first_row;
 	relist_cursor = cursor;
 	relisting = 1;
@@ -1142,13 +1144,13 @@ static void relist_match(ULONG i) {
 	if (!e)
 		return;
 	while (o < relist_len) {
-		if (strncmp(relist_sel + o, e->name, FM_MAX_NAME) == 0) {
+		if (strncmp(relist_sel + o, NM(e), FM_MAX_NAME) == 0) {
 			set_sel(i, 1);
 			break;
 		}
 		o = (UWORD)(o + strlen(relist_sel + o) + 1);
 	}
-	if (relist_cur[0] && strncmp(relist_cur, e->name, FM_MAX_NAME) == 0) {
+	if (relist_cur[0] && strncmp(relist_cur, NM(e), FM_MAX_NAME) == 0) {
 		cursor = anchor = i;
 		relist_cur[0] = 0;
 		relist_cursor = (ULONG)-1; // found
@@ -1171,6 +1173,7 @@ static void open_listing(const char *p, int keep) {
 	count = 0;
 	cache_base = 0;
 	cache_n = 0;
+	fm_names_free(&long_names);
 	first_row = keep ? relist_row : 0;
 	error = 0;
 	prov = 0;
@@ -1273,21 +1276,21 @@ int fm_pane_item_path(ULONG index, char *out) {
 		return FM_ERR_NOTFOUND;
 	if (!results_mode && !path[0] && !(p->flags & PF_NODISK)) {
 		int i = 0; // a volume: "DF1: (Twin)" is "DF1:"
-		while (p->name[i] && (i == 0 || p->name[i - 1] != ':')) {
-			out[i] = p->name[i];
+		while (NM(p)[i] && (i == 0 || NM(p)[i - 1] != ':')) {
+			out[i] = NM(p)[i];
 			i++;
 		}
 		out[i] = 0;
 		return 0;
 	}
 	if (!results_mode)
-		return fm_path_join(out, path, p->name);
+		return fm_path_join(out, path, NM(p));
 	if (fm_path_join(out, results_root, "") != 0)
 		return FM_ERR_NOMEM;
 	if (p->dir != NO_DIR && dirpool[p->dir]
 		&& fm_path_join(out, out, dirpool + p->dir) != 0)
 		return FM_ERR_NOMEM;
-	return fm_path_join(out, out, p->name);
+	return fm_path_join(out, out, NM(p));
 }
 
 // ---- Large Icons (change large-icons-view) -----------------------------------
@@ -1308,13 +1311,13 @@ static int hide_info(void) {
 	for (i = 0; i < count; i++)
 		cache[i].flags &= (UBYTE)~PF_HASICON;
 	for (i = 0; i < count; i++) { // mark objects; mark their .info (bit 0)
-		int l = (int)strlen(cache[i].name);
-		if (!ends_info(cache[i].name) || l <= 5)
+		int l = (int)strlen(NM(&cache[i]));
+		if (!ends_info(NM(&cache[i])) || l <= 5)
 			continue;
-		memcpy(base, cache[i].name, (unsigned long)(l - 5));
+		memcpy(base, NM(&cache[i]), (unsigned long)(l - 5));
 		base[l - 5] = 0;
 		for (j = 0; j < count; j++)
-			if (j != i && fm_name_cmp(cache[j].name, base) == 0) {
+			if (j != i && fm_name_cmp(NM(&cache[j]), base) == 0) {
 				cache[j].flags |= PF_HASICON;
 				cache[i].flags |= 1; // to go
 				break;
@@ -1388,7 +1391,7 @@ static void probe(struct pentry *p) {
 	APTR old;
 
 	p->flags |= PF_PROBED;
-	if (is_module(p->name) || fm_path_join(full, path, p->name))
+	if (is_module(NM(p)) || fm_path_join(full, path, NM(p)))
 		return;
 	old = fm_sys_quiet();
 	f = prov->open(full, FM_OPEN_READ);
@@ -1436,12 +1439,12 @@ static int icon_scan(int load) {
 				repaint(i);
 			return 1;
 		}
-		if (!large || fm_icons_state(p->name) != FM_ICON_UNKNOWN
+		if (!large || fm_icons_state(NM(p)) != FM_ICON_UNKNOWN
 		    || (!path[0] && (p->flags & PF_NODISK)))
 			continue; // (a drive without a disk keeps its drawn icon)
 		if (!load)
 			return 1;
-		fm_icons_load(win->WScreen, path, p->name, has_info(p), p->is_dir,
+		fm_icons_load(win->WScreen, path, NM(p), has_info(p), p->is_dir,
 			      (p->flags & PF_PROGRAM) != 0);
 		repaint(i);
 		return 1;
@@ -1585,10 +1588,17 @@ void fm_pane_select_none(void) {
 ULONG fm_pane_selected_count(void) { return sel_count; }
 ULONG fm_pane_selected_bytes(void) { return sel_bytes; }
 
+static void to_entry(const struct pentry *p, struct fm_entry *e) {
+	fm_append((char *)e->name, 0, FM_MAX_NAME, NM(p));
+	e->size = p->size;
+	e->prot = p->prot;
+	e->is_dir = p->is_dir;
+	e->type = p->is_dir ? FM_TYPE_DIR : FM_TYPE_FILE;
+}
+
 int fm_pane_selected_entry(struct fm_entry *e) {
 	const struct pentry *p = 0;
 	ULONG i;
-	int k;
 
 	if (sel_count != 1)
 		return 0;
@@ -1599,13 +1609,7 @@ int fm_pane_selected_entry(struct fm_entry *e) {
 		}
 	if (!p)
 		return 0;
-	for (k = 0; k < FM_MAX_NAME - 1 && p->name[k]; k++)
-		e->name[k] = (UBYTE)p->name[k];
-	e->name[k] = 0;
-	e->size = p->size;
-	e->prot = p->prot;
-	e->is_dir = p->is_dir;
-	e->type = p->is_dir ? FM_TYPE_DIR : FM_TYPE_FILE;
+	to_entry(p, e);
 	e->year = p->year;
 	e->month = p->month;
 	e->day = p->day;
@@ -1617,20 +1621,13 @@ int fm_pane_selected_entry(struct fm_entry *e) {
 // Copy cached item i into *e (pulling it into the cache if need be).
 static int load_entry(ULONG i, struct fm_entry *e) {
 	const struct pentry *p = entry_at(i);
-	int k;
 	if (!p && !loading) { // outside the cache window: bring it in
 		refill_from(i);
 		p = entry_at(i);
 	}
 	if (!p)
 		return 0;
-	for (k = 0; k < FM_MAX_NAME - 1 && p->name[k]; k++)
-		e->name[k] = (UBYTE)p->name[k];
-	e->name[k] = 0;
-	e->size = p->size;
-	e->prot = p->prot;
-	e->is_dir = p->is_dir;
-	e->type = p->is_dir ? FM_TYPE_DIR : FM_TYPE_FILE;
+	to_entry(p, e);
 	return 1;
 }
 
@@ -1657,7 +1654,6 @@ int fm_pane_prev_selected(ULONG *index, struct fm_entry *e) {
 	ULONG i = *index;
 	while (i > 0) {
 		const struct pentry *p;
-		int k;
 		i--;
 		if (!is_sel(i))
 			continue;
@@ -1668,13 +1664,7 @@ int fm_pane_prev_selected(ULONG *index, struct fm_entry *e) {
 		}
 		if (!p)
 			return 0;
-		for (k = 0; k < FM_MAX_NAME - 1 && p->name[k]; k++)
-			e->name[k] = (UBYTE)p->name[k];
-		e->name[k] = 0;
-		e->size = p->size;
-		e->prot = p->prot;
-		e->is_dir = p->is_dir;
-		e->type = p->is_dir ? FM_TYPE_DIR : FM_TYPE_FILE;
+		to_entry(p, e);
 		*index = i;
 		return 1;
 	}
@@ -1701,7 +1691,7 @@ LONG fm_pane_cut_label_at(WORD x, WORD y, const char **name, WORD *cx,
 	cols = fm_divw(*cw, fw);
 	// The same rules as draw_item's.
 	if (view == FM_VIEW_ICONS || view == FM_VIEW_LARGE) {
-		nm = p->name;
+		nm = NM(p);
 		cut = (int)strlen(nm) > cols - 1;
 	} else if (view == FM_VIEW_LIST) {
 		nm = shown_name(p, nb, cols - 1);
@@ -1747,7 +1737,7 @@ int fm_pane_selected_named(const char *name) {
 	ULONG i;
 	for (i = 0; i < count; i++)
 		if (is_sel(i) && (e = entry_at(i)) != 0
-		    && fm_name_cmp(e->name, name) == 0)
+		    && fm_name_cmp(NM(e), name) == 0)
 			return 1;
 	return 0;
 }
@@ -2208,6 +2198,7 @@ void fm_pane_layout(struct Window *w, WORD x, WORD y, WORD width, WORD h,
 
 void fm_pane_detach(void) {
 	close_dir();
+	fm_names_free(&long_names);
 	if (scroller_added && win) {
 		RemoveGadget(win, &hscroller);
 		RemoveGadget(win, &scroller);

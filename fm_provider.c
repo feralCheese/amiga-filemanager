@@ -34,7 +34,7 @@ const struct fm_provider_ops *fm_provider_for_path(const char *path) {
 
 // The seconds went into fm_entry's padding: no list or stack frame grew
 // (change keep-file-dates).
-_Static_assert(sizeof(void *) != 4 || sizeof(struct fm_entry) == 56,
+_Static_assert(sizeof(void *) != 4 || sizeof(struct fm_entry) == 132,
 	       "fm_entry grew");
 
 int fm_date_usable(const struct fm_entry *e) {
@@ -87,6 +87,13 @@ int fm_provider_list(const struct fm_provider_ops **out, int max) {
 	return provider_count;
 }
 
+void fm_provider_idle(void) {
+	int i;
+	for (i = 0; i < provider_count; i++)
+		if (providers[i]->idle)
+			providers[i]->idle();
+}
+
 int fm_provider_browsable(const char *path) {
 	char loc[FM_MAX_PATH];
 	const struct fm_provider_ops *inner;
@@ -102,7 +109,7 @@ int fm_provider_browsable(const char *path) {
 	return inner && inner->claims && inner != fm_provider_for_path(path);
 }
 
-int fm_provider_roots(char name[][FM_MAX_NAME], char dev[][FM_MAX_DEV],
+int fm_provider_roots(char name[][FM_VOL_NAME], char dev[][FM_MAX_DEV],
 		      ULONG id[], int max) {
 	int i, n = 0;
 	for (i = 0; i < provider_count && n < max; i++) {
@@ -192,7 +199,7 @@ static int root_cmp(const struct fm_root *a, const struct fm_root *b) {
 }
 
 int fm_provider_computer(struct fm_root out[], int max) {
-	static char vname[16][FM_MAX_NAME];
+	static char vname[16][FM_VOL_NAME];
 	static char vdev[16][FM_MAX_DEV];
 	static UBYTE st[16];
 	ULONG vid[16];
@@ -202,7 +209,7 @@ int fm_provider_computer(struct fm_root out[], int max) {
 		max = 16;
 	n = fm_provider_roots(vname, vdev, vid, max);
 	for (i = 0; i < n; i++) {
-		memcpy(out[i].name, vname[i], FM_MAX_NAME);
+		memcpy(out[i].name, vname[i], FM_VOL_NAME);
 		memcpy(out[i].dev, vdev[i], FM_MAX_DEV);
 		out[i].state = FM_DISK_OK;
 		out[i].id = vid[i];

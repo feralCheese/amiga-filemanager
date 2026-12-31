@@ -17,8 +17,13 @@
 
 #include <exec/types.h>
 
-#define FM_MAX_PATH 128
-#define FM_MAX_NAME 32 // display name; full name lives in the path
+#define FM_MAX_PATH 256 // 255 characters: the most AmigaDOS takes (a BSTR)
+#define FM_MAX_NAME 108 // an object's full name with its NUL (fib_FileName)
+#define FM_VOL_NAME 32  // a volume's, assign's or drive's name
+// A name that must not be used ends in one of these characters, and
+// fm_path_join() refuses it: it was cut, and could be another object's.
+#define FM_NAME_CUT  1  // longer than FM_MAX_NAME - 1 (in an archive)
+#define FM_NAME_LOST 2  // no memory to keep it (fm_name)
 #define FM_MAX_DEV 8   // device name of a root ("DF0"), see roots()
 #define FM_MAX_COMMENT 80 // an object's comment with its NUL (fib_Comment)
 
@@ -73,6 +78,7 @@ enum fm_err {
 	FM_ERR_NOTEMPTY = -10, // directory not empty
 	FM_ERR_FULL = -11,    // destination full
 	FM_ERR_INUSE = -12,   // object in use (e.g. a drawer held by an assign)
+	FM_ERR_LONG = -14,    // a name or path longer than can be used
 	FM_ERR_DISK = -13,    // another disk is where the path leads (fm_volume)
 };
 
@@ -80,7 +86,7 @@ struct fm_provider; // opaque; registered implementations (amigados, zip, ...)
 
 // Common entry: native protection bits + size + date, per the spec.
 struct fm_entry {
-	UBYTE  name[FM_MAX_NAME]; // display name, NUL-terminated
+	UBYTE  name[FM_MAX_NAME]; // NUL-terminated
 	ULONG  type;              // FM_TYPE_DIR / FM_TYPE_FILE
 	ULONG  prot;              // FM_PROT_* (providers fill what they support)
 	ULONG  size;              // bytes (FM_ATTR_SIZE)
@@ -175,12 +181,21 @@ struct fm_provider_ops {
 	// holding path - for the status bar. Returns 0 or FM_ERR_*.
 	int (*volinfo)(const char *path, ULONG *free_kb, ULONG *total_kb);
 
+	// Optional (may be NULL: no limit but FM_MAX_NAME): how many characters
+	// a name in the drawer path may have. AmigaDOS cuts a longer one and
+	// says nothing. May make a file there and delete it, to find out.
+	int (*name_max)(const char *path);
+
 	// Optional (may be NULL): finish writes made under the location path
 	// (a batch of copies into it is complete). Archive providers write
 	// their index here; until then a new archive is incomplete. Callers
 	// flush the destination after every batch, also after an error or
 	// cancel. Returns 0 or FM_ERR_*.
 	int (*flush)(const char *path);
+	// Optional (may be NULL): no command is running. Give back memory
+	// that was kept for the length of a command (change memory-and-long-
+	// names: unpacking takes 33K, half of what a 512K Amiga has free).
+	void (*idle)(void);
 
 	// Optional (may be NULL): the provider's top-level locations, the
 	// children of the "Computer" root. name[i] is the root's name; its
@@ -189,7 +204,7 @@ struct fm_provider_ops {
 	// FM_ERR_*.
 	// Of two disks that share a name, each has its drive as its name
 	// (fm_volume.h). id[i] tells disks apart, 0 = unknown.
-	int (*roots)(char name[][FM_MAX_NAME], char dev[][FM_MAX_DEV],
+	int (*roots)(char name[][FM_VOL_NAME], char dev[][FM_MAX_DEV],
 		     ULONG id[], int max);
 
 	// Optional (may be NULL): what kind of drive dev (a roots() dev[]
@@ -227,7 +242,7 @@ const char *fm_disk_state_text(int state);
 
 // One child of the computer root (fm_provider_computer).
 struct fm_root {
-	char name[FM_MAX_NAME]; // the volume, or the drive ("DF1") without a disk
+	char name[FM_VOL_NAME]; // the volume, or the drive ("DF1") without a disk
 	char dev[FM_MAX_DEV];   // the drive serving it, "" if none is known
 	ULONG id;               // the disk (see roots()), 0 = none
 	UBYTE kind;             // FM_DRIVE_*
@@ -260,6 +275,8 @@ void fm_provider_register(const struct fm_provider_ops *ops);
 const struct fm_provider_ops *fm_provider_for_path(const char *path);
 // Iterate all registered providers (index 0..n-1); returns count.
 int fm_provider_list(const struct fm_provider_ops **out, int max);
+// Tell every provider that no command is running (see idle()).
+void fm_provider_idle(void);
 
 // Locations inside a file: an archive's contents are named "<file>/..."
 // ("DF0:Games.zip/" is the archive root, "DF0:Games.zip" the file itself).
@@ -278,7 +295,7 @@ int fm_provider_canonical(const char *in, char *out);
 
 // All providers' roots (see roots()), in registration order; returns the
 // count (at most max).
-int fm_provider_roots(char name[][FM_MAX_NAME], char dev[][FM_MAX_DEV],
+int fm_provider_roots(char name[][FM_VOL_NAME], char dev[][FM_MAX_DEV],
 		      ULONG id[], int max);
 
 // The computer root's children in the order the tree and the pane show

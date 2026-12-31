@@ -22,7 +22,8 @@
 #define HASH(p) ((UWORD)(((win[p] << 6) ^ (win[(p) + 1] << 3) ^ win[(p) + 2]) \
 			  & (HSIZE - 1)))
 
-static UBYTE *win, *obuf; // from FM_POOL_ARCHIVE
+static UBYTE *win, *obuf; // win, head and obuf: one block
+#define MEM (WIN + HSIZE * sizeof(UWORD) + OUTBUF)
 static UWORD *head;       // last position per hash, NONE = empty
 static UWORD lit_code[288]; // fixed literal/length codes, bit-reversed
 static UBYTE lit_len[288];
@@ -47,13 +48,11 @@ int fm_deflate_init(void) {
 
 	if (win)
 		return 1;
-	win = fm_pool_alloc(FM_POOL_ARCHIVE, WIN);
-	head = fm_pool_alloc(FM_POOL_ARCHIVE, HSIZE * sizeof(UWORD));
-	obuf = fm_pool_alloc(FM_POOL_ARCHIVE, OUTBUF);
-	if (!win || !head || !obuf) {
-		win = 0;
+	win = (UBYTE *)fm_mem_alloc(MEM);
+	if (!win)
 		return 0;
-	}
+	head = (UWORD *)(win + WIN);
+	obuf = win + WIN + HSIZE * sizeof(UWORD);
 	// RFC 1951 3.2.6 fixed codes; Huffman codes go out MSB first, the
 	// bit writer is LSB first, hence reversed.
 	for (s = 0; s < 288; s++) {
@@ -187,6 +186,12 @@ static void slide(void) {
 		head[i] = (h != NONE && h >= HIST) ? (UWORD)(h - HIST) : NONE;
 	}
 	blen = 0;
+}
+
+void fm_deflate_release(void) {
+	fm_mem_free(win, MEM);
+	win = 0;
+	busy = 0;
 }
 
 int fm_deflate_begin(fm_deflate_output out, void *ctx) {

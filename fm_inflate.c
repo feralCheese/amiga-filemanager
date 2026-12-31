@@ -44,7 +44,7 @@ const UBYTE fm_dfl_dext[30] = {
 	0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6,
 	7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13 };
 
-static UBYTE *win, *ibuf;      // from FM_POOL_ARCHIVE
+static UBYTE *win, *ibuf;      // one block, while it is needed
 static fm_inflate_input in_fn;
 static void *in_ctx;
 static UWORD ipos, ilen;       // input buffer state
@@ -56,14 +56,11 @@ static ULONG total;            // bytes produced (distance check)
 static ULONG stored_left;      // bytes left in a stored block
 static UWORD copy_len, copy_dist; // match copy in progress
 
-int fm_inflate_init(void) {
-	if (!win) {
-		win = fm_pool_alloc(FM_POOL_ARCHIVE, WSIZE);
-		ibuf = fm_pool_alloc(FM_POOL_ARCHIVE, IBUF);
-		if (!win || !ibuf)
-			win = ibuf = 0;
+void fm_inflate_release(void) {
+	if (win && !busy) {
+		fm_mem_free(win, WSIZE + IBUF);
+		win = ibuf = 0;
 	}
-	return win != 0;
 }
 
 // ---- input --------------------------------------------------------------------
@@ -281,10 +278,11 @@ static void header(void) {
 // ---- stream -------------------------------------------------------------------------
 
 int fm_inflate_begin(fm_inflate_input in, void *ctx) {
-	if (!win)
-		return FM_ERR_NOMEM;
 	if (busy)
 		return FM_ERR_INUSE;
+	if (!win && !(win = (UBYTE *)fm_mem_alloc(WSIZE + IBUF)))
+		return FM_ERR_NOMEM;
+	ibuf = win + WSIZE;
 	in_fn = in;
 	in_ctx = ctx;
 	ipos = ilen = 0;

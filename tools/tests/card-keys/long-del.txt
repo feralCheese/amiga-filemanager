@@ -1,0 +1,32 @@
+w 60
+k A-l
+n 40 bs
+t LONG:one
+k ret
+w 80
+m 271 108
+c
+w 20
+s
+k A-d
+w 20
+m 53 118
+c
+w 60
+s
+k A-l
+n 40 bs
+t LONG:two
+k ret
+w 80
+m 382 108
+c
+w 20
+s
+k A-d
+w 20
+m 53 118
+c
+w 60
+s
+k A-q

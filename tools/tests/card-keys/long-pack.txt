@@ -1,0 +1,30 @@
+w 60
+k A-l
+n 40 bs
+t LONG:all
+k ret
+w 130
+k A-a
+w 10
+k A-p
+w 30
+k ret
+w 200
+s
+m 271 108
+c
+w 20
+k A-a
+w 10
+k f10
+w 10
+k ret
+w 10
+n 3 down
+k ret
+w 30
+s
+k ret
+w 250
+s
+k A-q

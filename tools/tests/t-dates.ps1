@@ -26,7 +26,7 @@ $root = (Resolve-Path "$PSScriptRoot\..\..").Path
 $uae  = 'C:\RetroDev\projects\amiga\winuae'
 $env:PATH = "$ext;$ext\opt\bin;$env:PATH"
 # The user's own WinUAE stays alone (it may use the same hard disk image).
-if (Get-Process winuae64 -ErrorAction SilentlyContinue) { throw 'WinUAE is running: close it first.' }
+if (Get-Process winuae64 -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowTitle -and $_.MainWindowTitle -notmatch '\[fm-(card|dates|boot)-' }) { throw 'WinUAE is running: close it first.' }
 
 Set-Location $root
 $mode = if ($Time) { 3 } else { 2 }

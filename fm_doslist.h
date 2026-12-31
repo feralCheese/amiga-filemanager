@@ -24,7 +24,7 @@ LONG fm_doslist_head_offset(void);
 // count, or a negative FM_ERR_* on failure. Duplicate names are listed
 // once. Volumes (e.g. "Workbench1.3:") are separate entries from the
 // devices ("DF0:") that hold them.
-int fm_doslist_enumerate(UBYTE kind[], char path[][FM_MAX_PATH], int max);
+int fm_doslist_enumerate(UBYTE kind[], char path[][FM_VOL_NAME + 1], int max);
 
 // Enumerate and print the volume list to the console (Write(Output()));
 // no-op without a console. Used for task verification (task 2.1).
@@ -39,7 +39,7 @@ void fm_doslist_report_console(void);
 // shares its name with another gets its drive as its name too (see
 // fm_volume.h). id[i] tells disks apart (name and creation date), never 0.
 // Returns the count, or a negative FM_ERR_* on failure.
-int fm_doslist_volumes(char name[][FM_MAX_NAME], char dev[][FM_DEV_NAME],
+int fm_doslist_volumes(char name[][FM_VOL_NAME], char dev[][FM_DEV_NAME],
 		       ULONG id[], int max);
 // The own name of the volume in drive dev (no ':'); 0 if there is none.
 int fm_doslist_volume_in(const char *dev, char *out);
@@ -91,7 +91,7 @@ int fm_doslist_format_dev(const char *dev, struct fm_drive_dev *out);
 // 1 if the volume now in the drive served by handler is the one SYS: is
 // assigned to: the disk the system booted from. By volume, not by drive:
 // with that disk taken out, the drive is no boot disk. name (may be NULL,
-// FM_MAX_NAME bytes) gets the volume's name. Reads no disk, no requester.
+// FM_VOL_NAME bytes) gets the volume's name. Reads no disk, no requester.
 int fm_doslist_boot_disk(struct MsgPort *handler, char *name);
 // The disk of the file system at handler: FM_DISK_OK when it has a
 // mounted volume, else as fm_doslist_empty_drives says (ACTION_DISK_INFO;

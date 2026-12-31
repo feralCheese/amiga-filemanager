@@ -55,6 +55,18 @@ int fm_bn(LONG v) {
 	return fm_bs(decimal(v, t));
 }
 
+int fm_bname(const char *s, int max) {
+	int l = (int)strlen(s), head = max - 11, room = bmax;
+	if (l <= max || head < 1)
+		return fm_bs(s);
+	if (bn + head + 1 < bmax)
+		bmax = bn + head + 1; // so far and no further
+	fm_bs(s);
+	bmax = room;
+	fm_bs("...");
+	return fm_bs(s + l - 8);
+}
+
 int fm_blen(void) {
 	return bn;
 }

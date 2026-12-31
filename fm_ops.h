@@ -33,11 +33,13 @@ struct fm_progress {
 	ULONG skipped;     // items left as they were because of a clash
 	int skip_err;      // why the last one was (FM_ERR_EXISTS, _PROT)
 	ULONG comments_lost; // comments the destination would not take
+	ULONG shortened;   // names too long for the destination
 };
 
 #define FM_CLASH_REPLACE 1
 #define FM_CLASH_SKIP    2
 #define FM_CLASH_CANCEL  3
+#define FM_CLASH_NOMEM   4 // could not ask: stops the operation
 // fm_op_copy / fm_op_move: the item was skipped as a whole (counted in
 // pr->skipped). Not an error: a batch goes on.
 #define FM_SKIPPED 1
@@ -97,6 +99,17 @@ int fm_op_flush(const char *dest_dir);
 // or the first FM_ERR_* with fm_op_failed_item() naming the entry.
 int fm_op_test(const char *path, ULONG *files, struct fm_progress *pr);
 
+// The path of the object src (called name) in the drawer dir: dir/name, or
+// with a shorter name if dir's disk does not take one that long. out:
+// FM_MAX_PATH bytes, may be dir. fm_op_copy and fm_op_move do the same for
+// what is inside a drawer. 0 or FM_ERR_*.
+int fm_op_dest(const char *src, const char *dir, const char *name, char *out,
+	       struct fm_progress *pr);
+// Before and after a command that copies or moves: forget those names.
+void fm_op_names_reset(void);
+// How many characters a name in dir may have, or FM_ERR_*.
+int fm_op_name_max(const char *dir);
+
 int fm_op_rename(const char *oldpath, const char *newpath);
 int fm_op_mkdir(const char *path);
 
@@ -104,7 +117,8 @@ int fm_op_mkdir(const char *path);
 const char *fm_op_failed_item(void);
 
 // Join dir and name into out (FM_MAX_PATH bytes), adding '/' unless dir
-// ends in ':' or '/'. Returns 0, or FM_ERR_NOMEM when too long.
+// ends in ':' or '/'. Returns 0, FM_ERR_LONG when it is too long, or what
+// is wrong with a name that was cut (FM_NAME_CUT, FM_NAME_LOST).
 int fm_path_join(char *out, const char *dir, const char *name);
 
 // 1 if two paths name the same location (AmigaDOS names ignore case).

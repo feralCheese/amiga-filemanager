@@ -73,7 +73,13 @@ emulator.
     lz4.
 
   You can extract from archives and create new ones ("Create ZIP...",
-  "Create LHA...").
+  "Create LHA..."). Unpacking a ZIP needs 33K of free memory in one piece,
+  and creating one 16K, but only while it runs.
+- **Long names:** names of up to 106 characters work in full, on disks that
+  take them (such as `DOS\7`) and in archives, and so do paths of up to 255
+  characters. A name that is too long for the destination disk is shortened
+  so that it stays unique ("A long na~1.txt"), and the result says how many
+  were.
 - **Address toolbar:** Back, Forward, Up and Refresh, plus a location field
   that takes typed paths, volume names, drive names and assigns. On
   Kickstart 2.0 and later, clicking into the field selects its text, so

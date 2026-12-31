@@ -39,12 +39,15 @@ static const struct fm_dc_ui *ui;
 #endif
 
 #define MAX_TRACKS 160 // 80 cylinders x 2 heads (DD and HD alike)
-// Memory left free while buffers are taken: chip RAM for the screen,
-// windows and requesters (more from 2.0 on, where other programs run
-// alongside), and some other memory for everything else.
-#define RESERVE_CHIP_13 (24UL * 1024)
+// Memory left free while buffers are taken, each in one piece: chip RAM
+// for windows and requesters (more from 2.0 on, where other programs run
+// alongside), and some other memory for everything else. In small pieces it
+// is no use: 1.3 then shows the questions as red alerts. They take twice
+// as much on a screen of 4 colours, which a 512K Amiga does not have here.
+#define RESERVE_CHIP_13 ((AvailMem(MEMF_FAST) ? 40UL : 24UL) * 1024)
 #define RESERVE_CHIP_20 (64UL * 1024)
-#define RESERVE_FAST    (64UL * 1024)
+#define RESERVE_FAST_13 (32UL * 1024)
+#define RESERVE_FAST_20 (64UL * 1024)
 
 struct drv {
 	const struct fm_drive_dev *d;
@@ -58,7 +61,6 @@ static struct drv sd, td;   // source and target (td unused with one drive)
 static struct drv *src, *dst;
 static APTR buf[MAX_TRACKS]; // read tracks waiting to be written
 static ULONG nbuf, tsize, tracks;
-static ULONG nlent; // buf[0..nlent) lie in the borrowed archive pool
 static APTR vbuf;           // verify read-back, disk name check
 // 1.3's trackdisk.device reads and writes only chip memory: tracks kept
 // elsewhere (fast RAM, a trapdoor's slow RAM) pass through this chip
@@ -192,6 +194,8 @@ static int get_disk(struct drv *v, int what, int prompt, int chk, ULONG old) {
 			prompt = 0;
 			continue;
 		}
+		// The device may still hold a track of the disk before this one.
+		cmd(v, CMD_CLEAR, 0, 0, 0);
 		return 1;
 	}
 }
@@ -304,9 +308,8 @@ static int write_track(ULONG t, APTR b, ULONG done) {
 // ---- the copy ------------------------------------------------------------------
 
 static void free_bufs(void) {
-	while (nbuf > nlent)
+	while (nbuf)
 		FreeMem(buf[--nbuf], tsize);
-	nbuf = nlent = 0;
 	if (vbuf)
 		FreeMem(vbuf, tsize);
 	if (cbuf)
@@ -314,41 +317,33 @@ static void free_bufs(void) {
 	vbuf = cbuf = 0;
 }
 
-// Take track buffers of one memory type while it stays above its reserve.
+// Take track buffers of one memory type, but not its reserve.
 static void take_type(ULONG type, ULONG reserve, ULONG want) {
-	while (nbuf < want && AvailMem(type) >= tsize + reserve) {
-		buf[nbuf] = AllocMem(tsize, type);
-		if (!buf[nbuf])
-			break;
+	APTR keep = AllocMem(reserve, type);
+	if (!keep)
+		return;
+	while (nbuf < want && (buf[nbuf] = AllocMem(tsize, type)) != 0)
 		nbuf++;
-	}
+	FreeMem(keep, reserve);
 }
 
 // One track buffer for two drives; for one, as many as fit - the whole
 // disk when memory allows, so it is read in one pass and written after a
-// single swap. Every kind of memory is used: the archive codecs' idle
-// pool, then fast RAM (on 1.3 also a trapdoor's slow RAM), then chip RAM,
-// each kept above its reserve.
+// single swap. Every kind of memory is used: fast RAM (on 1.3 also a
+// trapdoor's slow RAM), then chip RAM, each kept above its reserve.
 static int take_bufs(int one) {
 	int v36 = SysBase->LibNode.lib_Version >= 36;
 	ULONG want = one ? tracks : 1;
 
-	nbuf = nlent = 0;
+	nbuf = 0;
 	vbuf = AllocMem(tsize, v36 ? MEMF_PUBLIC : MEMF_CHIP);
 	if (!vbuf)
 		return 0;
-	if (!v36 && !(cbuf = AllocMem(tsize, MEMF_CHIP)))
+	if (!v36 && AvailMem(MEMF_FAST) // no such memory, no such tracks
+	    && !(cbuf = AllocMem(tsize, MEMF_CHIP)))
 		return 0;
-	if (one) { // the archive codecs' pool is idle now: tracks there too
-		ULONG size;
-		UBYTE *p = (UBYTE *)fm_pool_lend(FM_POOL_ARCHIVE, &size);
-		if (p)
-			for (; size >= tsize && nbuf < want; size -= tsize, p += tsize)
-				buf[nbuf++] = p;
-		nlent = nbuf;
-	}
-	take_type(MEMF_FAST, RESERVE_FAST, want);
 	take_type(MEMF_CHIP, v36 ? RESERVE_CHIP_20 : RESERVE_CHIP_13, want);
+	take_type(MEMF_FAST, v36 ? RESERVE_FAST_20 : RESERVE_FAST_13, want);
 	if (!nbuf && (buf[0] = AllocMem(tsize, MEMF_PUBLIC)) != 0)
 		nbuf = 1; // at least one track, reserve or not
 	return nbuf > 0;
@@ -402,9 +397,10 @@ static int copy(int one, ULONG *written) {
 		cmd(dst, CMD_UPDATE, 0, 0, 0);
 		t += n;
 		if (one && t < tracks) { // and the source back
+			int again = 0; // the wrong disk was in: asked already
 			mark = changes(dst);
-			for (;;) {
-				if (!get_disk(src, FM_DC_SOURCE, 1, 1, mark))
+			for (;; again = 1) {
+				if (!get_disk(src, FM_DC_SOURCE, !again, !again, mark))
 					return FM_ERR_CANCEL;
 				if (!last_crc || (rd(src, tracks - 1, vbuf) == 0
 				    && fm_crc32(0, (const UBYTE *)vbuf, tsize)
@@ -412,7 +408,6 @@ static int copy(int one, ULONG *written) {
 					break;
 				if (!ask(FM_DC_WRONG, src, 0, 0))
 					return FM_ERR_CANCEL;
-				mark = changes(src);
 			}
 		}
 	}
@@ -638,7 +633,7 @@ int fm_format(const struct fm_drive_dev *d, const char *name, ULONG dostype,
 	tsize = d->secs * d->block;
 	tracks = d->cyls * d->heads;
 	vbuf = cbuf = 0;
-	nbuf = nlent = 0;
+	nbuf = 0;
 	if (d->floppy) {
 		if (tracks > MAX_TRACKS)
 			return FM_ERR_NOTSUP;

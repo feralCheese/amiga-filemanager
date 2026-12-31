@@ -1,0 +1,73 @@
+w 60
+k A-l
+n 40 bs
+t CARD:
+k ret
+w 100
+k S-f10
+w 10
+n 3 down
+k ret
+w 30
+k t
+w 5
+k ret
+w 5
+q 100
+s
+k L-v
+w 5
+q 300
+x 1 -
+w 20
+x 1 E
+w 45
+k L-v
+w 5
+q 300
+k L-v
+w 5
+q 300
+x 1 -
+w 20
+x 1 B
+w 45
+k L-v
+w 5
+q 300
+s
+x 1 -
+w 20
+x 1 K
+w 45
+k L-v
+w 5
+q 300
+s
+l 21
+x 1 -
+w 20
+x 1 E
+w 45
+k L-v
+w 5
+q 300
+x 1 -
+w 20
+x 1 K
+w 45
+k L-v
+w 5
+q 300
+z
+x 1 -
+w 20
+x 1 E
+w 45
+k L-v
+w 5
+q 300
+s
+w 20
+s
+k A-q

@@ -1,0 +1,115 @@
+w 60
+k A-l
+n 40 bs
+t CARD:b
+k ret
+w 80
+k A-a
+w 10
+k A-c
+w 20
+e 1500
+w 5
+k A-s
+w 30
+s
+m 271 108
+c
+w 15
+s
+k A-d
+w 30
+s
+m 271 108
+c
+w 15
+s
+k A-n
+w 30
+s
+m 271 108
+c
+w 15
+s
+k A-r
+w 30
+s
+m 271 108
+c
+w 15
+s
+k A-i
+w 30
+s
+m 271 108
+c
+w 15
+s
+k A-t
+w 30
+s
+m 271 108
+c
+w 15
+s
+k A-f
+w 30
+s
+m 271 108
+c
+w 15
+s
+k A-k
+w 30
+s
+m 271 108
+c
+w 15
+s
+k f10
+w 30
+s
+m 271 108
+c
+w 15
+s
+k S-f10
+w 30
+s
+m 271 108
+c
+w 15
+s
+r
+w 5
+k A-s
+w 30
+s
+k esc
+w 20
+m 271 108
+c
+w 15
+k A-r
+w 20
+k esc
+w 20
+s
+k A-d
+w 25
+s
+k L-b
+w 20
+s
+k A-l
+n 40 bs
+t CARD:
+k ret
+w 160
+e 1500
+k A-v
+w 60
+s
+r
+w 5
+k A-q

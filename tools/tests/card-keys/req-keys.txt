@@ -1,0 +1,20 @@
+w 60
+k A-l
+n 40 bs
+t CARD:b
+k ret
+w 80
+k A-a
+w 10
+k A-d
+w 25
+s
+k L-b
+w 25
+s
+k A-d
+w 25
+k L-v
+w 60
+s
+k A-q

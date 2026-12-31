@@ -46,7 +46,11 @@ int fm_ask_options(struct Window *parent, int *toolbar, int *view,
 int fm_ask_string(struct Window *parent, const char *title,
 		  const char *prompt, char *buf, int max);
 
-// Yes/no requester (AutoRequest; on KS1.3 Left-Amiga+V / +B answer it from
+// 1 if a dialog, card, question or menu could not open for lack of memory
+// since the last call. Those functions then return as if cancelled.
+int fm_dialog_no_memory(void);
+
+// Yes/no requester (the system's own; on KS1.3 Left-Amiga+V / +B answer it from
 // the keyboard). Returns 1 for yes. With yes NULL it is a notice with the
 // one button no (returns 0).
 int fm_confirm(struct Window *parent, const char *line1, const char *line2,
@@ -63,7 +67,8 @@ int fm_popup(struct Window *parent, WORD x, WORD y,
 // A name clash in a copy, move, paste or drop (change replace-existing):
 // "<name> is already in <drawer>", the existing and the new file's size
 // and date, Replace (R or Return), Skip (S) or Cancel (Esc), and "Do the
-// same for the rest" (A). Returns FM_CLASH_REPLACE, _SKIP or _CANCEL;
+// same for the rest" (A). Returns FM_CLASH_REPLACE, _SKIP or _CANCEL, or
+// _NOMEM when there is no memory for the question;
 // *all receives the checkbox.
 struct fm_entry;
 int fm_ask_replace(struct Window *parent, const char *dst,

@@ -7,7 +7,7 @@
 #define MAX_ROOTS 16
 
 struct roots { // on the stack: 700 bytes
-	char name[MAX_ROOTS][FM_MAX_NAME], dev[MAX_ROOTS][FM_MAX_DEV];
+	char name[MAX_ROOTS][FM_VOL_NAME], dev[MAX_ROOTS][FM_MAX_DEV];
 	ULONG id[MAX_ROOTS];
 	int n;
 };
@@ -20,7 +20,7 @@ static void get(struct roots *r) {
 // ':', or 0 if there is none.
 static int prefix(const char *path, char *out) {
 	int i;
-	for (i = 0; path[i] && path[i] != ':' && i < FM_MAX_NAME - 1; i++)
+	for (i = 0; path[i] && path[i] != ':' && i < FM_VOL_NAME - 1; i++)
 		out[i] = path[i];
 	out[i] = 0;
 	return path[i] == ':' ? i + 1 : 0;
@@ -36,7 +36,7 @@ static void join(const char *root, const char *rest, char *out) {
 
 ULONG fm_volume_id(const char *path) {
 	struct roots r;
-	char p[FM_MAX_NAME];
+	char p[FM_VOL_NAME];
 	int i;
 	if (!prefix(path, p))
 		return 0;
@@ -49,7 +49,7 @@ ULONG fm_volume_id(const char *path) {
 
 int fm_volume_find(ULONG id, const char *path, char *out) {
 	struct roots r;
-	char p[FM_MAX_NAME];
+	char p[FM_VOL_NAME];
 	int i, rest = prefix(path, p), hit = -1, hits = 0;
 
 	if (!rest) {
@@ -94,7 +94,7 @@ int fm_volume_name(const char *dev, char *out) {
 }
 
 void fm_volume_label(const char *root, char *out, int max) {
-	char v[FM_MAX_NAME];
+	char v[FM_VOL_NAME];
 	int n = fm_append(out, 0, max, root);
 	n = fm_append(out, n, max, ":");
 	if (fm_volume_name(root, v) && fm_name_cmp(root, v)) { // a drive
@@ -106,7 +106,7 @@ void fm_volume_label(const char *root, char *out, int max) {
 
 void fm_volume_fix(LONG lock, char *path) {
 	struct roots r;
-	char p[FM_MAX_NAME], dev[FM_MAX_DEV];
+	char p[FM_VOL_NAME], dev[FM_MAX_DEV];
 	ULONG id = fm_doslist_lock_id(lock, dev);
 	int i, rest = prefix(path, p);
 
@@ -123,7 +123,7 @@ void fm_volume_fix(LONG lock, char *path) {
 
 const char *fm_volume_pref_path(const char *path) {
 	static char out[FM_MAX_PATH];
-	char p[FM_MAX_NAME], v[FM_MAX_NAME];
+	char p[FM_VOL_NAME], v[FM_VOL_NAME];
 	int rest = prefix(path, p);
 	if (!rest || !fm_volume_name(p, v))
 		return path;

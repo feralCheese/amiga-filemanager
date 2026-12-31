@@ -79,7 +79,7 @@ static int copy_bstr(BSTR name, char *out, int max) {
 
 // Walk the list under Forbid(), filling kind[]/path[] with "NAME:" for
 // device, assign and volume nodes. Duplicate names are merged.
-int fm_doslist_enumerate(UBYTE kind[], char path[][FM_MAX_PATH], int max) {
+int fm_doslist_enumerate(UBYTE kind[], char path[][FM_VOL_NAME + 1], int max) {
 	int count = 0;
 	int guard = 0;
 	BPTR p;
@@ -98,8 +98,8 @@ int fm_doslist_enumerate(UBYTE kind[], char path[][FM_MAX_PATH], int max) {
 
 		if (t == FM_DOSL_DEVICE || t == FM_DOSL_ASSIGN
 			|| t == FM_DOSL_VOLUME) {
-			char nm[FM_MAX_PATH];
-			int len = copy_bstr(node->dol_Name, nm, FM_MAX_PATH - 1);
+			char nm[FM_VOL_NAME + 1];
+			int len = copy_bstr(node->dol_Name, nm, FM_VOL_NAME);
 			int j, dup = 0;
 
 			if (len > 0) {
@@ -130,9 +130,9 @@ static void con_str(BPTR out, const char *s) {
 }
 
 void fm_doslist_report_console(void) {
-	// Static, not stack: 24 * FM_MAX_PATH would eat most of a 4K CLI stack.
+	// Static, not stack: it would eat most of a 4K CLI stack.
 	static UBYTE kind[24];
-	static char path[24][FM_MAX_PATH];
+	static char path[24][FM_VOL_NAME + 1];
 	int n, i;
 	BPTR out;
 
@@ -175,10 +175,10 @@ static int readable(ULONG a);
 // A volume node's id: its name (case ignored) and creation date.
 static ULONG volume_id(const struct DosList *v) {
 	const struct DateStamp *d = &v->dol_misc.dol_volume.dol_VolumeDate;
-	char nm[FM_MAX_NAME];
+	char nm[FM_VOL_NAME];
 	ULONG h = 5381;
 	int i;
-	copy_bstr(v->dol_Name, nm, FM_MAX_NAME);
+	copy_bstr(v->dol_Name, nm, FM_VOL_NAME);
 	for (i = 0; nm[i]; i++)
 		h = h * 33 + (UBYTE)fm_lower((UBYTE)nm[i]);
 	h = h * 33 + (ULONG)d->ds_Days;
@@ -219,7 +219,7 @@ static int volume_gone(struct MsgPort *port, const struct DosList *v) {
 		   && (struct DosList *)addr_of(inf.id_VolumeNode) != v);
 }
 
-int fm_doslist_volumes(char name[][FM_MAX_NAME], char dev[][FM_DEV_NAME],
+int fm_doslist_volumes(char name[][FM_VOL_NAME], char dev[][FM_DEV_NAME],
 		       ULONG id[], int max) {
 	struct { struct MsgPort *task; struct DosList *node; } vol[16];
 	int count = 0, guard = 0, i, j, k;
@@ -241,7 +241,7 @@ int fm_doslist_volumes(char name[][FM_MAX_NAME], char dev[][FM_DEV_NAME],
 		// A volume is mounted while its handler task is set; a volume
 		// whose disk was removed stays listed with dol_Task == NULL.
 		if (v->dol_Type == FM_DOSL_VOLUME && v->dol_Task
-			&& copy_bstr(v->dol_Name, name[count], FM_MAX_NAME) > 0) {
+			&& copy_bstr(v->dol_Name, name[count], FM_VOL_NAME) > 0) {
 			drive_of_task(v->dol_Task, dev[count]);
 			id[count] = volume_id(v);
 			vol[count].task = v->dol_Task;
@@ -256,7 +256,7 @@ int fm_doslist_volumes(char name[][FM_MAX_NAME], char dev[][FM_DEV_NAME],
 		    && volume_gone(vol[i].task, vol[i].node)) {
 			count--;
 			for (k = i--; k < count; k++) {
-				memcpy(name[k], name[k + 1], FM_MAX_NAME);
+				memcpy(name[k], name[k + 1], FM_VOL_NAME);
 				memcpy(dev[k], dev[k + 1], FM_DEV_NAME);
 				id[k] = id[k + 1];
 				vol[k] = vol[k + 1];
@@ -271,7 +271,7 @@ int fm_doslist_volumes(char name[][FM_MAX_NAME], char dev[][FM_DEV_NAME],
 					twin[i] = 1;
 		for (i = 0; i < count; i++)
 			if (twin[i] && dev[i][0]) {
-				memset(name[i], 0, FM_MAX_NAME);
+				memset(name[i], 0, FM_VOL_NAME);
 				memcpy(name[i], dev[i], FM_DEV_NAME);
 			}
 	}
@@ -292,7 +292,7 @@ int fm_doslist_volume_in(const char *dev, char *out) {
 			if (v->dol_Type == FM_DOSL_VOLUME && v->dol_Task) {
 				drive_of_task(v->dol_Task, d);
 				if (same_ci(d, dev))
-					found = copy_bstr(v->dol_Name, out, FM_MAX_NAME) > 0;
+					found = copy_bstr(v->dol_Name, out, FM_VOL_NAME) > 0;
 			}
 			p = v->dol_Next;
 		}
@@ -324,7 +324,7 @@ int fm_doslist_is_drive(const char *name) {
 
 // drives: 1 = volumes and drives, 2 = only drives.
 int fm_doslist_leads_somewhere(const char *name, int drives) {
-	char nm[FM_MAX_NAME];
+	char nm[FM_VOL_NAME];
 	int guard = 0, found = 0;
 	BPTR p;
 	if (!DOSBase)
@@ -336,7 +336,7 @@ int fm_doslist_leads_somewhere(const char *name, int drives) {
 			struct DosList *v = (struct DosList *)addr_of(p);
 			if ((drives < 2 && v->dol_Type == FM_DOSL_VOLUME && v->dol_Task)
 			    || (drives && v->dol_Type == FM_DOSL_DEVICE))
-				found = copy_bstr(v->dol_Name, nm, FM_MAX_NAME) > 0
+				found = copy_bstr(v->dol_Name, nm, FM_VOL_NAME) > 0
 					&& same_ci(nm, name);
 			p = v->dol_Next;
 		}
@@ -702,7 +702,7 @@ int fm_doslist_boot_disk(struct MsgPort *handler, char *name) {
 				if (v && readable((ULONG)v) && v->dol_Task == handler) {
 					boot = 1;
 					if (name)
-						copy_bstr(v->dol_Name, name, FM_MAX_NAME);
+						copy_bstr(v->dol_Name, name, FM_VOL_NAME);
 				}
 			}
 			p = d->dol_Next;

@@ -1,0 +1,67 @@
+w 60
+k A-l
+n 40 bs
+t LONG:big
+k ret
+w 130
+m 271 108
+c
+w 30
+s
+k A-s
+w 40
+s
+k esc
+w 20
+k A-d
+w 20
+s
+m 391 120
+c
+w 20
+k A-r
+w 20
+s
+k esc
+w 10
+k A-2
+w 20
+s
+k A-3
+w 20
+s
+k A-t
+w 60
+s
+k esc
+w 20
+k A-l
+n 40 bs
+t LONG:all
+k ret
+w 130
+k A-1
+w 60
+m 271 108
+c
+w 30
+s
+k A-l
+n 40 bs
+t LONG:deep/xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx/yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy/zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz
+k ret
+w 120
+s
+k A-a
+w 10
+k A-c
+w 20
+k A-l
+n 200 bs
+t LONG:out
+k ret
+w 130
+k A-v
+w 80
+s
+k A-q

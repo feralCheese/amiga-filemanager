@@ -77,6 +77,9 @@ static int last_err;
 
 // One-entry cache for claims(): is this archive path a file?
 static char claim_path[FM_MAX_PATH];
+// The archive in the path an operation was given. One at a time: no
+// operation leads to another one of this provider, but for claims().
+static char arch[FM_MAX_PATH];
 static int claim_ok;
 
 static int fail(int e) {
@@ -337,6 +340,8 @@ static int read_central(struct zsrc *s, ULONG *off, struct zent *z) {
 	if (r)
 		return r;
 	z->name[n] = 0;
+	if (nl > n)
+		z->name[n - 1] = FM_NAME_CUT;
 	for (i = 0; i < n; i++)
 		if (z->name[i] == '\\')
 			z->name[i] = '/'; // some old DOS zippers
@@ -399,10 +404,10 @@ static void fill(struct fm_entry *e, const struct zent *z, const char *nm,
 	int i;
 
 	memset(e, 0, sizeof(*e));
-	if (nlen > FM_MAX_NAME - 1)
-		nlen = FM_MAX_NAME - 1;
-	for (i = 0; i < nlen; i++)
+	for (i = 0; i < nlen && i < FM_MAX_NAME - 1; i++)
 		e->name[i] = (UBYTE)nm[i];
+	if (i < nlen)
+		e->name[i - 1] = FM_NAME_CUT;
 	e->is_dir = (UBYTE)dir;
 	e->type = dir ? FM_TYPE_DIR : FM_TYPE_FILE;
 	e->size = dir ? 0 : z->usize;
@@ -630,9 +635,13 @@ static int ws_begin(const char *arch) {
 		return FM_ERR_NOTSUP;
 	if (u->stat(arch, &e) == 0)
 		return FM_ERR_NOTSUP; // existing archives are not modified
+	if (!fm_deflate_init()) // before there is an archive to leave behind
+		return FM_ERR_NOMEM;
 	ws.f = u->open(arch, FM_OPEN_WRITE);
-	if (!ws.f)
+	if (!ws.f) {
+		fm_deflate_release();
 		return u->error ? u->error() : FM_ERR_IO;
+	}
 	ws.u = u;
 	memcpy(ws.arch, arch, FM_MAX_PATH);
 	ws.fpos = ws.pos = ws.high = 0;
@@ -690,7 +699,7 @@ static void ws_index(const char *rel, ULONG off) {
 static int ws_name(const char *rel, int dir, char *out) {
 	int n = rel_len(rel);
 	if (n == 0 || n + dir >= FM_MAX_PATH)
-		return FM_ERR_NOMEM;
+		return FM_ERR_LONG;
 	memcpy(out, rel, (unsigned long)n);
 	if (dir)
 		out[n++] = '/';
@@ -829,7 +838,6 @@ static int zip_claims(const char *path) {
 }
 
 static struct fm_file *zip_opendir(const char *path) {
-	static char arch[FM_MAX_PATH];
 	const char *rel;
 	struct zdir *d = 0;
 	int i, r, n;
@@ -919,7 +927,6 @@ static int zip_closedir(struct fm_file *f) {
 }
 
 static int zip_stat(const char *path, struct fm_entry *e) {
-	static char arch[FM_MAX_PATH];
 	const char *rel, *nm;
 	int r, n;
 
@@ -964,7 +971,6 @@ static int zip_stat(const char *path, struct fm_entry *e) {
 static LONG zip_inflate_in(void *ctx, UBYTE *buf, ULONG max);
 
 static struct fm_file *zip_open(const char *path, ULONG mode) {
-	static char arch[FM_MAX_PATH];
 	const char *rel;
 	struct zfile *zf = 0;
 	struct zent *z = &ztmp;
@@ -1107,7 +1113,6 @@ static LONG zip_write(struct fm_file *f, const void *buf, ULONG len) {
 
 // The archive being written, if path is inside it (rel = the part after).
 static int in_session(const char *path, const char **rel) {
-	static char arch[FM_MAX_PATH];
 	return split(path, arch, rel) && ws.active && same_ci(ws.arch, arch);
 }
 
@@ -1141,7 +1146,7 @@ static int zip_rename(const char *oldpath, const char *newpath) {
 }
 
 static int make_dir(const char *path) {
-	static char arch[FM_MAX_PATH], name[FM_MAX_PATH];
+	static char name[FM_MAX_PATH];
 	const char *rel;
 	LONG hlen;
 	int n, r;
@@ -1312,6 +1317,7 @@ static int zip_flush(const char *path) {
 	}
 	ws.u->close(ws.f);
 	ws.active = 0;
+	fm_deflate_release();
 	return r ? fail(r) : 0;
 }
 
@@ -1342,4 +1348,5 @@ const struct fm_provider_ops fm_zip_ops = {
 	.next_comment = zip_next_comment,
 	.volinfo = 0,
 	.flush = zip_flush,
+	.idle = fm_inflate_release,
 };

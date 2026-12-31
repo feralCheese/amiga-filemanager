@@ -28,16 +28,10 @@ static const ULONG base_pool_sizes[FM_POOL_COUNT] = {
 	8 * 1024,  // FM_POOL_ENTRIES
 	4 * 1024,  // FM_POOL_TREE
 	8 * 1024,  // FM_POOL_SCRATCH
-	// Archive codecs, never scaled: inflate's 32K window (the format's
-	// maximum distance) + 512-byte input buffer (fm_inflate.c), and
-	// deflate's 8K window + 4K hash heads + 4.1K block output
-	// (fm_deflate.c). Both carved once; they may run at the same time
-	// (copying from one archive into a new one).
-	49 * 1024,       // FM_POOL_ARCHIVE
 };
 
 static const char *const pool_names[FM_POOL_COUNT] = {
-	"entries", "tree", "scratch", "archive",
+	"entries", "tree", "scratch",
 };
 
 void fm_sys_probe(void) {
@@ -90,14 +84,14 @@ int fm_pool_init(void) {
 	for (int i = 0; i < FM_POOL_COUNT; i++) {
 		ULONG size = base_pool_sizes[i];
 		// Scale caches on enhanced systems; keep the baseline identical.
-		if (si->bigmem && i != FM_POOL_SCRATCH && i != FM_POOL_ARCHIVE)
+		if (si->bigmem && i != FM_POOL_SCRATCH)
 			size *= 4;
 
 		// Any memory (fast first): keeps chip free for graphics.
 		pools[i].base = AllocMem(size, MEMF_PUBLIC | MEMF_CLEAR);
 		pools[i].total = pools[i].base ? size : 0;
 		pools[i].used = 0;
-		if (!pools[i].base && i != FM_POOL_ARCHIVE)
+		if (!pools[i].base)
 			ok = 0;
 	}
 	return ok;
@@ -133,15 +127,6 @@ void *fm_mem_alloc(ULONG size) {
 void fm_mem_free(void *p, ULONG size) {
 	if (p)
 		FreeMem(p, size);
-}
-
-void *fm_pool_lend(int id, ULONG *size) {
-	if (id < 0 || id >= FM_POOL_COUNT || !pools[id].base) {
-		*size = 0;
-		return 0;
-	}
-	*size = pools[id].total;
-	return pools[id].base;
 }
 
 const char *fm_pool_name(int id) {
@@ -296,6 +281,15 @@ void fm_sys_stack_own(void *lower, ULONG size) {
 		*p = STACK_PAINT;
 }
 
+// The deepest the stack ever was, in bytes (a little more on the CLI's).
+ULONG fm_sys_stack_peak(void) {
+	UBYTE *p = paint_lo;
+	while (p < paint_top && *p == STACK_PAINT)
+		p++;
+	return own_stack ? (ULONG)(paint_top - p)
+			 : (ULONG)(paint_top + 64 - p) + STACK_ABOVE;
+}
+
 void fm_sys_report_usage(ULONG pane_entries, ULONG tree_nodes) {
 	if (!DOSBase)
 		return;
@@ -312,15 +306,11 @@ void fm_sys_report_usage(ULONG pane_entries, ULONG tree_nodes) {
 	report_ulong(chip_big_low / 1024);
 	report_str("K\n");
 	if (paint_lo) {
-		UBYTE *p = paint_lo;
-		while (p < paint_top && *p == STACK_PAINT)
-			p++;
 		report_str(own_stack ? "  stack peak " : "  stack peak ~");
-		report_ulong(own_stack ? (ULONG)(paint_top - p)
-				       : (ULONG)(paint_top + 64 - p) + STACK_ABOVE);
+		report_ulong(fm_sys_stack_peak());
 		report_str(" of ");
 		report_ulong(stack_size);
-		report_str(p == paint_lo ? " bytes (paint all used!)\n"
+		report_str(*paint_lo != STACK_PAINT ? " bytes (paint all used!)\n"
 					 : " bytes\n");
 	}
 	report_str("  caches: pane ");

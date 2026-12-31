@@ -8,11 +8,13 @@
 #include "fm_dialog.h"
 #include "fm_provider.h"
 #include "fm_ops.h"
+#include "fm_name.h"
 #include "fm_volume.h"
 
 #include <intuition/intuition.h>
 #include <intuition/intuitionbase.h>
 #include <intuition/sghooks.h>
+#include <devices/inputevent.h>
 #include <utility/hooks.h>
 #include <graphics/gfxbase.h>
 #include <proto/intuition.h>
@@ -31,6 +33,8 @@ extern struct IntuitionBase *IntuitionBase;
 #define RAW_UP 0x4C
 #define RAW_DOWN 0x4D
 #define RAW_LEFT 0x4F
+#define RAW_V2 0x34
+#define RAW_B 0x35
 #define RAW_RIGHT 0x4E
 #define POPUP_MAX 32   // rows in a popup menu
 #define POPUP_SEP_H 5  // height of a separator row
@@ -44,6 +48,24 @@ static void font_metrics(void) {
 	}
 }
 
+
+// A dialog, card or menu could not open (change memory-and-long-names). The
+// caller sees "cancelled", and the event loop then says why.
+static UBYTE no_memory;
+
+int fm_dialog_no_memory(void) {
+	int r = no_memory;
+	no_memory = 0;
+	return r;
+}
+
+static struct Window *open_window(struct NewWindow *nw) {
+	struct Window *w = OpenWindow(nw);
+	fm_sys_sample(); // task 7.3: chip with the dialog open
+	if (!w)
+		no_memory = 1;
+	return w;
+}
 
 // Close a dialog and give the keyboard back to its parent. KS1.3 leaves
 // NO window active when the active window closes, so keys would go
@@ -195,7 +217,7 @@ __asm__(
 
 int fm_ask_string(struct Window *parent, const char *title,
 		  const char *prompt, char *buf, int max) {
-	static UBYTE sbuf[ASK_COLS + 2], undo[ASK_COLS + 2], work[ASK_COLS + 2];
+	static UBYTE sbuf[FM_MAX_NAME], undo[FM_MAX_NAME], work[FM_MAX_NAME];
 	static struct StringInfo si;
 	static struct StringExtend sx_ext;
 	static struct Hook esc_hook;
@@ -226,6 +248,8 @@ int fm_ask_string(struct Window *parent, const char *title,
 	si.UndoBuffer = undo;
 	si.MaxChars = (WORD)max;
 	si.BufferPos = (WORD)i;
+	if (i > ASK_COLS - 1) // the end of a long name shows
+		si.DispPos = (WORD)(i - (ASK_COLS - 1));
 	// Container frame drawn as the gadget's border, just outside the text.
 	sxy[0] = -3;            sxy[1] = -2;
 	sxy[2] = (WORD)(sw + 2); sxy[3] = -2;
@@ -280,8 +304,7 @@ int fm_ask_string(struct Window *parent, const char *title,
 	nw.FirstGadget = &sg;
 	nw.Title = (UBYTE *)title;
 	nw.Type = WBENCHSCREEN;
-	w = OpenWindow(&nw);
-	fm_sys_sample(); // task 7.3: chip with the dialog open
+	w = open_window(&nw);
 	if (!w)
 		return 0;
 	text_at(w->RPort, sx, 14, prompt, ASK_COLS, PEN_TEXT, PEN_BG);
@@ -330,6 +353,8 @@ int fm_confirm(struct Window *parent, const char *line1, const char *line2,
 	struct IntuiText neg = { 0, 1, JAM2, 6, 3, 0, (UBYTE *)no, 0 };
 	int len1 = (int)strlen(line1), len2 = line2 ? (int)strlen(line2) : 0;
 	WORD width;
+	struct Window *w;
+	int answer = -1;
 
 	font_metrics();
 	body2.TopEdge = (WORD)(4 + rh);
@@ -338,9 +363,44 @@ int fm_confirm(struct Window *parent, const char *line1, const char *line2,
 	width = (WORD)(((len1 > len2 ? len1 : len2) + 6) * fw);
 	if (width < 30 * fw)
 		width = (WORD)(30 * fw);
-	// No yes text: one button, a notice (change disk-copy).
-	return AutoRequest(parent, &body, yes ? &pos : 0, &neg, 0, 0, width,
-			   (WORD)(rh * 5 + 20)) ? 1 : 0;
+	// No yes text: one button, a notice (change disk-copy). What AutoRequest
+	// does, but it cannot tell "no" from "no memory".
+	w = BuildSysRequest(parent, &body, yes ? &pos : 0, &neg,
+			    IDCMP_GADGETUP | IDCMP_RAWKEY, width,
+			    (WORD)(rh * 5 + 20));
+	fm_sys_sample();
+	if ((ULONG)w <= 1) {
+		// No memory for the window. 1.3 may show an alert in its place;
+		// 1 is a "yes" to that. 0 is "no", or there was no alert either.
+		if (!w)
+			no_memory = 1;
+		return (int)(ULONG)w;
+	}
+	while (answer < 0) {
+		struct IntuiMessage *m;
+		if (IntuitionBase->LibNode.lib_Version >= 36) {
+			LONG r = SysReqHandler(w, 0, TRUE);
+			if (r >= 0)
+				answer = r != 0;
+			continue;
+		}
+		WaitPort(w->UserPort);
+		while ((m = (struct IntuiMessage *)GetMsg(w->UserPort)) != 0) {
+			if (m->Class == IDCMP_GADGETUP)
+				answer = ((struct Gadget *)m->IAddress)->GadgetID != 0;
+			else if (m->Class == IDCMP_RAWKEY
+				 && (m->Qualifier & IEQUALIFIER_LCOMMAND)) {
+				// Left-Amiga+V and +B, as AutoRequest has them
+				if (m->Code == RAW_V2 && yes)
+					answer = 1;
+				else if (m->Code == RAW_B)
+					answer = 0;
+			}
+			ReplyMsg((struct Message *)m);
+		}
+	}
+	FreeSysRequest(w);
+	return answer;
 }
 
 // ---- popup menu -----------------------------------------------------------------
@@ -349,7 +409,7 @@ struct Window *fm_tip_open(WORD x, WORD y, const char *text) {
 	struct NewWindow nw;
 	struct Screen wb;
 	struct Window *w;
-	int len = (int)strlen(text), max;
+	int len = (int)strlen(text), max, rows, i;
 
 	font_metrics();
 	memset(&wb, 0, sizeof(wb));
@@ -360,13 +420,14 @@ struct Window *fm_tip_open(WORD x, WORD y, const char *text) {
 	max = (wb.Width - 8) / fw;
 	if (max > 99) // fm_text's limit
 		max = 99;
+	if (len <= 0 || max <= 0)
+		return 0;
+	rows = fm_divw(len + max - 1, (WORD)max); // a name wider than the screen
 	if (len > max)
 		len = max;
-	if (len <= 0)
-		return 0;
 	memset(&nw, 0, sizeof(nw));
 	nw.Width = (WORD)(len * fw + 6);
-	nw.Height = (WORD)(rh + 2);
+	nw.Height = (WORD)(rows * rh + 2);
 	nw.LeftEdge = (WORD)(x - nw.Width / 2);
 	nw.TopEdge = y;
 	if (nw.LeftEdge + nw.Width > wb.Width)
@@ -393,7 +454,9 @@ struct Window *fm_tip_open(WORD x, WORD y, const char *text) {
 	Draw(w->RPort, 0, 0);
 	SetAPen(w->RPort, PEN_BG);
 	RectFill(w->RPort, 1, 1, (WORD)(nw.Width - 2), (WORD)(nw.Height - 2));
-	text_at(w->RPort, 3, 1, text, len, PEN_TEXT, PEN_BG);
+	for (i = 0; i < rows; i++)
+		text_at(w->RPort, 3, (WORD)(1 + i * rh), text + i * max, len,
+			PEN_TEXT, PEN_BG);
 	fm_sys_sample(); // task 7.3: chip with the tooltip open
 	return w;
 }
@@ -455,8 +518,7 @@ fm_popup_ex(struct Window *parent, WORD x, WORD y, const char *const items[],
 	nw.Flags = WFLG_BORDERLESS | WFLG_ACTIVATE | WFLG_RMBTRAP
 		   | WFLG_REPORTMOUSE | WFLG_SMART_REFRESH | WFLG_NOCAREREFRESH;
 	nw.Type = WBENCHSCREEN;
-	w = OpenWindow(&nw);
-	fm_sys_sample(); // task 7.3: chip with the dialog open
+	w = open_window(&nw);
 	if (!w)
 		return -1;
 	CurrentTime(&t0s, &t0m); // parent input after this cancels the popup
@@ -693,8 +755,7 @@ int fm_edit_prot(struct Window *parent, const char *title, const char *what,
 	nw.FirstGadget = nshown ? &flag[0] : &ok.g;
 	nw.Title = (UBYTE *)title;
 	nw.Type = WBENCHSCREEN;
-	w = OpenWindow(&nw);
-	fm_sys_sample(); // task 7.3: chip with the dialog open
+	w = open_window(&nw);
 	if (!w)
 		return 0;
 	text_at(w->RPort, x0, 14, what, 30, PEN_TEXT, PEN_BG);
@@ -822,7 +883,7 @@ int fm_ask_diskcopy(struct Window *parent, const char *const names[], int n,
 	nw.FirstGadget = &bfrom.g;
 	nw.Title = (UBYTE *)"Disk Copy";
 	nw.Type = WBENCHSCREEN;
-	w = OpenWindow(&nw);
+	w = open_window(&nw);
 	if (!w)
 		return 0;
 	text_at(w->RPort, x0, 14, "Copy a floppy disk, track by track.", 36,
@@ -1015,8 +1076,7 @@ int fm_card_open(struct Window *parent, const char *title, int lines) {
 	}
 	nw.Title = (UBYTE *)title;
 	nw.Type = WBENCHSCREEN;
-	card = OpenWindow(&nw);
-	fm_sys_sample(); // task 7.3: chip with the dialog open
+	card = open_window(&nw);
 	card_parent = parent;
 	card_closed = 0;
 	if (!card)
@@ -1156,13 +1216,15 @@ int fm_card_ok(void) {
 #define PK_VOLUME 2     // kind: a volume at the top level
 
 struct pick_list { // AllocMem'd while the picker is open (512K budget)
-	char name[PICK_MAX][FM_MAX_NAME];
+	struct fm_kname name[PICK_MAX]; // read with PNM()
 	UBYTE kind[PICK_MAX];
 	UWORD order[PICK_MAX]; // sorted by name
-	char vol[PICK_ROOTS][FM_MAX_NAME];
+	char vol[PICK_ROOTS][FM_VOL_NAME];
 	char vdev[PICK_ROOTS][FM_MAX_DEV];
 };
 static struct pick_list *pl;
+static struct fm_names pick_names;
+#define PNM(k) fm_name_of(&pl->name[k])
 static UWORD pick_count, pick_top, pick_rows, nvol;
 static int pick_sel, pick_more; // selected row (-1 none); list cut short
 static char pick_cur[FM_MAX_PATH]; // location shown; "" = the volumes
@@ -1186,8 +1248,8 @@ static int prefix_ci(const char *s, const char *pre, int n) {
 
 static void with_colon(char *out, const char *name) {
 	int l = (int)strlen(name);
-	if (l > FM_MAX_NAME - 1)
-		l = FM_MAX_NAME - 1;
+	if (l > FM_VOL_NAME - 1)
+		l = FM_VOL_NAME - 1;
 	memcpy(out, name, (unsigned long)l);
 	out[l++] = ':';
 	out[l] = 0;
@@ -1197,10 +1259,10 @@ static void with_colon(char *out, const char *name) {
 static int pick_entry_path(int i, char *out) {
 	int k = pl->order[i], l;
 	if (pl->kind[k] == PK_VOLUME) {
-		with_colon(out, pl->name[k]);
+		with_colon(out, PNM(k));
 		return 0;
 	}
-	if (fm_path_join(out, pick_cur, pl->name[k]))
+	if (fm_path_join(out, pick_cur, PNM(k)))
 		return 1;
 	if (pl->kind[k] == PK_ARCHIVE) { // the location inside the file
 		l = (int)strlen(out);
@@ -1213,18 +1275,15 @@ static int pick_entry_path(int i, char *out) {
 }
 
 static void pick_add(const char *name, UBYTE kind) {
-	int i, j;
+	int j;
 	if (pick_count >= PICK_MAX) {
 		pick_more = 1;
 		return;
 	}
-	for (i = 0; i < FM_MAX_NAME - 1 && name[i]; i++)
-		pl->name[pick_count][i] = name[i];
-	pl->name[pick_count][i] = 0;
+	fm_name_keep(&pick_names, &pl->name[pick_count], name);
 	pl->kind[pick_count] = kind;
 	// insertion into the sorted order
-	for (j = pick_count; j > 0 && name_cmp(pl->name[pl->order[j - 1]],
-					       name) > 0; j--)
+	for (j = pick_count; j > 0 && name_cmp(PNM(pl->order[j - 1]), name) > 0; j--)
 		pl->order[j] = pl->order[j - 1];
 	pl->order[j] = pick_count++;
 }
@@ -1261,7 +1320,7 @@ static void pick_draw_dest(void) {
 
 // The volume column: the volume pick_cur is on is shown inverse.
 static void pick_draw_volumes(void) {
-	static char vn[FM_MAX_NAME + 2];
+	static char vn[FM_VOL_NAME + 8];
 	int r, cl;
 	for (r = 0; r < pick_rows; r++) {
 		if (r < nvol) {
@@ -1280,8 +1339,8 @@ static void pick_draw_list(void) {
 	for (r = 0; r < pick_rows; r++) {
 		i = pick_top + r;
 		if (i < pick_count) {
-			static char vn[FM_MAX_NAME + 2];
-			const char *nm = pl->name[pl->order[i]];
+			static char vn[FM_VOL_NAME + 8];
+			const char *nm = PNM(pl->order[i]);
 			if (pl->kind[pl->order[i]] == PK_VOLUME) { // "Work:"
 				fm_volume_label(nm, vn, sizeof(vn));
 				nm = vn;
@@ -1344,6 +1403,7 @@ static void pick_load(void) {
 	int i;
 
 	pick_count = 0;
+	fm_names_free(&pick_names);
 	pick_top = 0;
 	pick_sel = -1;
 	pick_more = 0;
@@ -1520,8 +1580,6 @@ void fm_string_arm(struct fm_field_sel *fs) {
 #define ID_FMT_GO 44
 #define RAW_F 0x23
 #define RAW_Q 0x10
-#define RAW_V2 0x34
-#define RAW_B 0x35
 #define FMT_COLS 44
 
 static void fmt_hit(struct Gadget *g, WORD x, WORD y, WORD w, WORD h, UWORD id) {
@@ -1634,8 +1692,7 @@ int fm_ask_format(struct Window *parent, const char *drive, char *name,
 	nw.FirstGadget = &sg;
 	nw.Title = (UBYTE *)"Format";
 	nw.Type = WBENCHSCREEN;
-	w = OpenWindow(&nw);
-	fm_sys_sample(); // task 7.3: chip with the dialog open
+	w = open_window(&nw);
 	if (!w)
 		return 0;
 	text_at(w->RPort, x0, y[0], "Drive:", 13, PEN_TEXT, PEN_BG);
@@ -1769,7 +1826,7 @@ int fm_ask_replace(struct Window *parent, const char *dst,
 		   int *all) {
 	static struct button yes, skipb, cancel;
 	static struct Gadget gall;
-	static char line[2][REPL_COLS + 1], dir[FM_MAX_PATH], name[FM_MAX_NAME + 20];
+	static char line[2][REPL_COLS + 1], dir[FM_MAX_PATH], name[REPL_COLS + 1];
 	struct NewWindow nw;
 	struct Window *w;
 	WORD x0 = 14, y0 = 14 + 4, bw, bh, yall;
@@ -1779,8 +1836,8 @@ int fm_ask_replace(struct Window *parent, const char *dst,
 		;
 	memcpy(dir, dst, (unsigned long)cut);
 	dir[cut > 0 && dst[cut - 1] == '/' ? cut - 1 : cut] = 0;
-	(fm_bat(name, sizeof(name)), fm_bs("\""), fm_bs(dst + cut),
-	 fm_bs("\" is already in"));
+	(fm_bat(name, sizeof(name)), fm_bs("\""),
+	 fm_bname(dst + cut, REPL_COLS - 16), fm_bs("\" is already in"));
 	(fm_bat(line[0], sizeof(line[0])), repl_line("Existing: ", old));
 	(fm_bat(line[1], sizeof(line[1])), repl_line("New:      ", src));
 	font_metrics();
@@ -1817,10 +1874,9 @@ int fm_ask_replace(struct Window *parent, const char *dst,
 	nw.FirstGadget = &gall;
 	nw.Title = (UBYTE *)"Replace?";
 	nw.Type = WBENCHSCREEN;
-	w = OpenWindow(&nw);
-	fm_sys_sample(); // task 7.3: chip with the dialog open
+	w = open_window(&nw);
 	if (!w)
-		return FM_CLASH_SKIP; // no memory for the question: keep the old
+		return FM_CLASH_NOMEM;
 	text_at(w->RPort, x0, y0, name, REPL_COLS, PEN_TEXT, PEN_BG);
 	text_at(w->RPort, x0, (WORD)(y0 + rh), dir, REPL_COLS, PEN_TEXT, PEN_BG);
 	text_at(w->RPort, x0, (WORD)(y0 + 3 * rh), line[0], REPL_COLS, PEN_TEXT,
@@ -1920,7 +1976,7 @@ int fm_ask_options(struct Window *parent, int *toolbar, int *view,
 	nw.FirstGadget = &gtb;
 	nw.Title = (UBYTE *)"Options";
 	nw.Type = WBENCHSCREEN;
-	w = OpenWindow(&nw);
+	w = open_window(&nw);
 	if (!w)
 		return 0;
 	text_at(w->RPort, x0, (WORD)(y2 + 2), "Default view:", 13, PEN_TEXT,
@@ -1989,8 +2045,10 @@ int fm_pick_drawer(struct Window *parent, const char *title, const char *what,
 	int last_row = -2, result = -1, i;
 
 	pl = (struct pick_list *)AllocMem(sizeof(*pl), MEMF_PUBLIC | MEMF_CLEAR);
-	if (!pl)
+	if (!pl) {
+		no_memory = 1;
 		return -1;
+	}
 	font_metrics();
 	memset(&wb, 0, sizeof(wb));
 	if (!GetScreenData((APTR)&wb, sizeof(wb), WBENCHSCREEN, 0))
@@ -2102,8 +2160,7 @@ int fm_pick_drawer(struct Window *parent, const char *title, const char *what,
 	nw.FirstGadget = &path_g;
 	nw.Title = (UBYTE *)title;
 	nw.Type = WBENCHSCREEN;
-	pick_w = OpenWindow(&nw);
-	fm_sys_sample(); // task 7.3: chip with the dialog open
+	pick_w = open_window(&nw);
 	if (!pick_w) {
 		FreeMem(pl, sizeof(*pl));
 		pl = 0;
@@ -2120,11 +2177,11 @@ int fm_pick_drawer(struct Window *parent, const char *title, const char *what,
 		nvol = 0;
 	for (i = 1; i < nvol; i++) { // by name, as the tree shows them
 		int j;
-		static char t[FM_MAX_NAME];
-		memcpy(t, pl->vol[i], FM_MAX_NAME);
+		static char t[FM_VOL_NAME];
+		memcpy(t, pl->vol[i], FM_VOL_NAME);
 		for (j = i; j > 0 && name_cmp(pl->vol[j - 1], t) > 0; j--)
-			memcpy(pl->vol[j], pl->vol[j - 1], FM_MAX_NAME);
-		memcpy(pl->vol[j], t, FM_MAX_NAME);
+			memcpy(pl->vol[j], pl->vol[j - 1], FM_VOL_NAME);
+		memcpy(pl->vol[j], t, FM_VOL_NAME);
 	}
 	memcpy(pick_cur, path, FM_MAX_PATH);
 	pick_load();
@@ -2221,6 +2278,7 @@ int fm_pick_drawer(struct Window *parent, const char *title, const char *what,
 	drain(pick_w);
 	close_dialog(pick_w, parent);
 	pick_w = 0;
+	fm_names_free(&pick_names);
 	FreeMem(pl, sizeof(*pl));
 	pl = 0;
 	return result;

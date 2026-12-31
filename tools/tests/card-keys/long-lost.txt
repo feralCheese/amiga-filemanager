@@ -1,0 +1,39 @@
+w 60
+k A-l
+n 40 bs
+t LONG:one
+k ret
+w 130
+k A-l
+n 40 bs
+t LONG:
+k ret
+w 130
+e 600
+w 5
+k A-l
+n 40 bs
+t LONG:all
+k ret
+w 160
+s
+k A-a
+w 10
+k A-c
+w 30
+s
+r
+w 5
+k A-d
+w 30
+k L-v
+w 60
+s
+k A-u
+w 100
+k A-a
+w 10
+k A-c
+w 30
+s
+k A-q

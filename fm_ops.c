@@ -36,7 +36,7 @@ static void copy_str(char *out, const char *in) {
 
 static int set_path(char *buf, const char *path) {
 	if (strlen(path) >= FM_MAX_PATH)
-		return FM_ERR_NOMEM;
+		return FM_ERR_LONG;
 	copy_str(buf, path);
 	return 0;
 }
@@ -44,9 +44,13 @@ static int set_path(char *buf, const char *path) {
 int fm_path_join(char *out, const char *dir, const char *name) {
 	int dl = (int)strlen(dir), nl = (int)strlen(name), sep;
 
+	if (nl && name[nl - 1] == FM_NAME_LOST)
+		return FM_ERR_NOMEM;
+	if (nl && name[nl - 1] == FM_NAME_CUT)
+		return FM_ERR_LONG;
 	sep = dl > 0 && dir[dl - 1] != ':' && dir[dl - 1] != '/';
 	if (dl + sep + nl >= FM_MAX_PATH)
-		return FM_ERR_NOMEM;
+		return FM_ERR_LONG;
 	if (out != dir)
 		copy_str(out, dir);
 	if (sep)
@@ -55,10 +59,11 @@ int fm_path_join(char *out, const char *dir, const char *name) {
 	return 0;
 }
 
-// Append name to buf in place; returns the old length to restore, or -1.
+// Append name to buf in place; returns the old length to restore, or what
+// fm_path_join says.
 static int push(char *buf, const char *name) {
-	int len = (int)strlen(buf);
-	return fm_path_join(buf, buf, name) ? -1 : len;
+	int len = (int)strlen(buf), err = fm_path_join(buf, buf, name);
+	return err ? err : len;
 }
 
 static void pop(char *buf, int len) {
@@ -110,10 +115,11 @@ const char *fm_err_text(int err) {
 	case FM_ERR_DISK:       return "another disk is in its place";
 	case FM_ERR_EXISTS:     return "already exists";
 	case FM_ERR_PROT:       return "protected";
-	case FM_ERR_NOMEM:      return "out of memory";
+	case FM_ERR_NOMEM:      return "not enough memory";
 	case FM_ERR_NOTSUP:     return "not supported";
 	case FM_ERR_BADARCHIVE: return "damaged archive";
 	case FM_ERR_CANCEL:     return "cancelled";
+	case FM_ERR_LONG:       return "name or path too long";
 	case FM_ERR_XDEV:       return "other volume";
 	case FM_ERR_NOTEMPTY:   return "not empty";
 	case FM_ERR_FULL:       return "disk full";
@@ -156,6 +162,8 @@ static int clash(struct fm_progress *pr, const struct fm_entry *se,
 	a = pr->clash(pr, dst_buf, se, old);
 	if (a == FM_CLASH_CANCEL)
 		return fail_at(src_buf, FM_ERR_CANCEL);
+	if (a == FM_CLASH_NOMEM)
+		return fail_at(src_buf, FM_ERR_NOMEM);
 	return a == FM_CLASH_REPLACE ? 0 : skip(pr, FM_ERR_EXISTS);
 }
 
@@ -167,7 +175,7 @@ static int temp_name(const struct fm_provider_ops *p) {
 	     cut--)
 		;
 	if (cut + 17 > FM_MAX_PATH)
-		return FM_ERR_NOMEM;
+		return FM_ERR_LONG;
 	memcpy(tmp_buf, dst_buf, (unsigned long)cut);
 	memcpy(tmp_buf + cut, "FileManager.tmp0", 17);
 	for (i = 0; i < 10; i++) {
@@ -176,6 +184,169 @@ static int temp_name(const struct fm_provider_ops *p) {
 			return 0;
 	}
 	return FM_ERR_EXISTS;
+}
+
+// ---- names too long for the destination (change memory-and-long-names) ------
+// AmigaDOS cuts such a name without a word, and also finds the file that has
+// the cut name. So it gets a shorter one here: its beginning, "~" and a
+// number, and its ending. What a name became is remembered for the length of
+// the command, so that an object and its icon stay a pair.
+
+struct shorter {
+	struct shorter *next;
+	ULONG dir, key;  // hashes: the destination drawer, the full name
+	UWORD size;      // of this piece of memory
+	char name[2];
+};
+static struct shorter *shorts;
+static int max_of;                 // characters allowed, 0 = not known yet
+static char max_for[FM_VOL_NAME];  // ... on this volume
+
+void fm_op_names_reset(void) {
+	while (shorts) {
+		struct shorter *s = shorts;
+		shorts = s->next;
+		fm_mem_free(s, s->size);
+	}
+	max_of = 0;
+}
+
+int fm_op_name_max(const char *dir) {
+	const struct fm_provider_ops *p = prov(dir);
+	int i, r;
+	if (!p || !p->name_max)
+		return FM_MAX_NAME - 1;
+	for (i = 0; dir[i] && dir[i] != ':' && i < FM_VOL_NAME - 1
+		    && dir[i] == max_for[i]; i++)
+		;
+	if (max_of && dir[i] == ':' && !max_for[i])
+		return max_of;
+	r = p->name_max(dir);
+	if (r <= 0)
+		return r;
+	for (i = 0; dir[i] && dir[i] != ':' && i < FM_VOL_NAME - 1; i++)
+		max_for[i] = dir[i];
+	max_for[i] = 0;
+	return max_of = r;
+}
+
+static ULONG hash_of(const char *s, int n) {
+	ULONG h = 5381;
+	while (n-- > 0 && *s)
+		h = h * 33 ^ (ULONG)lower((UBYTE)*s++);
+	return h;
+}
+
+static int is_info(const char *s, int n) {
+	return n > 5 && s[n - 5] == '.' && lower((UBYTE)s[n - 4]) == 'i'
+	       && lower((UBYTE)s[n - 3]) == 'n' && lower((UBYTE)s[n - 2]) == 'f'
+	       && lower((UBYTE)s[n - 1]) == 'o';
+}
+
+int fm_op_dest(const char *src, const char *dir, const char *name, char *out,
+	       struct fm_progress *pr) {
+	static char probe[FM_MAX_PATH + 6], cand[FM_MAX_NAME];
+	static struct fm_entry e;
+	const struct fm_provider_ops *p = prov(dir), *ps = prov(src);
+	struct shorter *s;
+	int n = (int)strlen(name), info = is_info(name, n), paired = info;
+	int dl = (int)strlen(dir), base, room, max, dot, num, err;
+	ULONG dh, key;
+
+	if (n <= 25 || !p || !p->name_max || (UBYTE)name[n - 1] < ' ')
+		return fm_path_join(out, dir, name);
+	if (!info) { // with an icon, "X.info" has to fit as well
+		memcpy(probe, src, strlen(src) + 1);
+		memcpy(probe + strlen(src), ".info", 6);
+		paired = strlen(probe) < FM_MAX_PATH && ps
+			 && ps->stat(probe, &e) == 0;
+	}
+	if (n + (paired && !info ? 5 : 0) <= 30)
+		return fm_path_join(out, dir, name);
+	max = fm_op_name_max(dir);
+	if (max <= 0)
+		return max;
+	if (n + (paired && !info ? 5 : 0) <= max)
+		return fm_path_join(out, dir, name);
+
+	base = info ? n - 5 : n;
+	room = paired ? max - 5 : max;
+	dh = hash_of(dir, dl);
+	key = hash_of(name, base);
+	if (out != dir)
+		copy_str(out, dir);
+	for (s = shorts; s; s = s->next)
+		if (s->dir == dh && s->key == key) { // its other half
+			err = fm_path_join(out, out, s->name);
+			if (!err && info) {
+				n = (int)strlen(out);
+				if (n + 6 > FM_MAX_PATH)
+					err = FM_ERR_LONG;
+				else
+					memcpy(out + n, ".info", 6);
+			}
+			return err;
+		}
+	for (dot = base - 1; dot > 0 && name[dot] != '.'; dot--)
+		;
+	if (dot <= 0 || base - dot > 5)
+		dot = base; // no ending to keep
+	for (num = 1; num < 1000; num++) {
+		char t[6];
+		int k = fm_append_num(t, 1, sizeof(t), num), i;
+		t[0] = '~';
+		i = room - k - (base - dot);
+		if (i > dot)
+			i = dot;
+		memcpy(cand, name, (unsigned long)i);
+		memcpy(cand + i, t, (unsigned long)k);
+		memcpy(cand + i + k, name + dot, (unsigned long)(base - dot));
+		i += k + base - dot;
+		cand[i] = 0;
+		for (s = shorts; s; s = s->next)
+			if (s->dir == dh && fm_name_cmp(s->name, cand) == 0)
+				break;
+		if (s)
+			continue; // given to another one in this command
+		out[dl] = 0;
+		err = fm_path_join(out, out, cand);
+		if (err)
+			return err;
+		if (p->stat(out, &e) == 0)
+			continue;
+		if (paired) {
+			k = (int)strlen(out);
+			if (k + 6 > FM_MAX_PATH)
+				return FM_ERR_LONG;
+			memcpy(out + k, ".info", 6);
+			if (p->stat(out, &e) == 0)
+				continue;
+			if (!info)
+				out[k] = 0;
+		}
+		s = (struct shorter *)fm_mem_alloc(sizeof(*s) + (ULONG)i);
+		if (!s)
+			return FM_ERR_NOMEM; // the pair could come apart
+		s->size = (UWORD)(sizeof(*s) + (ULONG)i);
+		s->dir = dh;
+		s->key = key;
+		memcpy(s->name, cand, (unsigned long)i + 1);
+		s->next = shorts;
+		shorts = s;
+		if (pr)
+			pr->shortened++;
+		return 0;
+	}
+	return FM_ERR_EXISTS;
+}
+
+// Append name to dst_buf as a name its disk takes, for the object src_buf.
+static int push_dest(const char *name, struct fm_progress *pr) {
+	int len = (int)strlen(dst_buf);
+	int err = fm_op_dest(src_buf, dst_buf, name, dst_buf, pr);
+	if (err)
+		dst_buf[len] = 0;
+	return err ? err : len;
 }
 
 // ---- copy -----------------------------------------------------------------
@@ -320,7 +491,8 @@ static int copy_data(const struct fm_entry *se, struct fm_progress *pr) {
 // Copy the file or tree at src_buf to dst_buf.
 static int copy_tree(struct fm_progress *pr) {
 	const struct fm_provider_ops *ps = prov(src_buf), *pd = prov(dst_buf);
-	struct fm_entry se, e;
+	struct fm_entry se;
+	static struct fm_entry e; // (static: not used after a level below it)
 	struct fm_file *d;
 	int err, merged = 0;
 	LONG r;
@@ -348,14 +520,15 @@ static int copy_tree(struct fm_progress *pr) {
 	if (!d)
 		return fail_at(src_buf, ps->error());
 	while ((r = ps->readdir(d, &e)) > 0) {
-		int sl = push(src_buf, (const char *)e.name);
-		int dl = push(dst_buf, (const char *)e.name);
-		if (sl < 0 || dl < 0) {
-			if (sl >= 0)
-				pop(src_buf, sl);
-			if (dl >= 0)
-				pop(dst_buf, dl);
-			err = fail_at(src_buf, FM_ERR_NOMEM);
+		int sl = push(src_buf, (const char *)e.name), dl;
+		if (sl < 0) {
+			err = fail_at(src_buf, sl);
+			break;
+		}
+		dl = push_dest((const char *)e.name, pr);
+		if (dl < 0) {
+			err = fail_at(src_buf, dl);
+			pop(src_buf, sl);
 			break;
 		}
 		err = copy_tree(pr);
@@ -387,7 +560,7 @@ int fm_op_copy(const char *src, const char *dst, struct fm_progress *pr) {
 	if (!copy_buf)
 		return FM_ERR_NOMEM;
 	if (set_path(src_buf, src) || set_path(dst_buf, dst))
-		return fail_at(src, FM_ERR_NOMEM);
+		return fail_at(src, FM_ERR_LONG);
 	if (!prov(src_buf) || !prov(dst_buf))
 		return fail_at(src, FM_ERR_NOTSUP);
 	if (path_within(dst_buf, src_buf)) // copying a directory into itself
@@ -404,7 +577,7 @@ int fm_op_copy(const char *src, const char *dst, struct fm_progress *pr) {
 // ExNext() walk is in progress is not safe on AmigaDOS.
 static int delete_tree(int force, struct fm_progress *pr) {
 	const struct fm_provider_ops *p = prov(src_buf);
-	struct fm_entry e;
+	static struct fm_entry e; // (as in copy_tree)
 	int err;
 
 	err = p->stat(src_buf, &e);
@@ -421,7 +594,7 @@ static int delete_tree(int force, struct fm_progress *pr) {
 	if (e.is_dir) {
 		for (;;) {
 			struct fm_file *d = p->opendir(src_buf);
-			struct fm_entry c;
+			static struct fm_entry c;
 			LONG r;
 			int len;
 
@@ -435,7 +608,7 @@ static int delete_tree(int force, struct fm_progress *pr) {
 				break;
 			len = push(src_buf, (const char *)c.name);
 			if (len < 0)
-				return fail_at(src_buf, FM_ERR_NOMEM);
+				return fail_at(src_buf, len);
 			err = delete_tree(force, pr);
 			pop(src_buf, len);
 			if (err)
@@ -453,7 +626,7 @@ static int delete_tree(int force, struct fm_progress *pr) {
 int fm_op_delete(const char *path, int force, struct fm_progress *pr) {
 	failed_item[0] = 0;
 	if (set_path(src_buf, path))
-		return fail_at(path, FM_ERR_NOMEM);
+		return fail_at(path, FM_ERR_LONG);
 	if (!prov(src_buf))
 		return fail_at(path, FM_ERR_NOTSUP);
 	if (pr && !pr->op)
@@ -486,7 +659,7 @@ static int tally_push(void) {
 int fm_tally_begin(const char *path) {
 	tally_depth = 0;
 	if (set_path(tally_path, path))
-		return FM_ERR_NOMEM;
+		return FM_ERR_LONG;
 	return tally_push();
 }
 
@@ -582,7 +755,7 @@ static int test_file(const struct fm_entry *e, struct fm_progress *pr) {
 
 static int test_tree(struct fm_progress *pr) {
 	const struct fm_provider_ops *p = prov(src_buf);
-	struct fm_entry e;
+	static struct fm_entry e; // (as in copy_tree)
 	struct fm_file *d = p->opendir(src_buf);
 	int err = 0;
 	LONG r;
@@ -592,7 +765,7 @@ static int test_tree(struct fm_progress *pr) {
 	while ((r = p->readdir(d, &e)) > 0) {
 		int sl = push(src_buf, (const char *)e.name);
 		if (sl < 0) {
-			err = fail_at(src_buf, FM_ERR_NOMEM);
+			err = fail_at(src_buf, sl);
 			break;
 		}
 		err = e.is_dir ? test_tree(pr) : test_file(&e, pr);
@@ -613,7 +786,7 @@ int fm_op_test(const char *path, ULONG *files, struct fm_progress *pr) {
 	if (!copy_buf)
 		return FM_ERR_NOMEM;
 	if (set_path(src_buf, path))
-		return fail_at(path, FM_ERR_NOMEM);
+		return fail_at(path, FM_ERR_LONG);
 	if (!prov(src_buf))
 		return fail_at(path, FM_ERR_NOTSUP);
 	err = test_tree(pr);
@@ -649,7 +822,7 @@ static int move_merge(struct fm_progress *pr) {
 
 	for (;;) {
 		struct fm_file *d = ps->opendir(src_buf);
-		struct fm_entry c, x;
+		static struct fm_entry c, x; // (as in copy_tree)
 		LONG r;
 		int sl, dl;
 		if (!d)
@@ -663,13 +836,13 @@ static int move_merge(struct fm_progress *pr) {
 		if (r == 0)
 			break;
 		sl = push(src_buf, (const char *)c.name);
-		dl = push(dst_buf, (const char *)c.name);
-		if (sl < 0 || dl < 0) {
-			if (sl >= 0)
-				pop(src_buf, sl);
-			if (dl >= 0)
-				pop(dst_buf, dl);
-			return fail_at(src_buf, FM_ERR_NOMEM);
+		if (sl < 0)
+			return fail_at(src_buf, sl);
+		dl = push_dest((const char *)c.name, pr);
+		if (dl < 0) {
+			fail_at(src_buf, dl);
+			pop(src_buf, sl);
+			return dl;
 		}
 		err = move_tree(pr);
 		if (err >= 0 && ps->stat(src_buf, &x) == 0)
@@ -748,7 +921,7 @@ static int move_tree(struct fm_progress *pr) {
 int fm_op_move(const char *src, const char *dst, struct fm_progress *pr) {
 	failed_item[0] = 0;
 	if (set_path(src_buf, src) || set_path(dst_buf, dst))
-		return fail_at(src, FM_ERR_NOMEM);
+		return fail_at(src, FM_ERR_LONG);
 	if (!prov(src_buf) || !prov(dst_buf))
 		return fail_at(src, FM_ERR_NOTSUP);
 	if (!fm_path_same(src_buf, dst_buf) && path_within(dst_buf, src_buf))

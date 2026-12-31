@@ -53,3 +53,4 @@ void fm_prefs_folder_set(const char *path, UBYTE view, UBYTE sort, UBYTE rev,
 
 // Save if anything changed (at exit).
 void fm_prefs_flush(void);
+void fm_prefs_free(void); // at exit

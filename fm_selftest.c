@@ -1407,11 +1407,17 @@ done:
 // window (tools/tests/t-card.ps1). One command a line:
 //   t text      type it
 //   k [A-][S-]name   a key: ret esc bs del up down left right f10 space, or
-//               a character; A- with right Amiga, S- with Shift
+//               a character; A- with right Amiga, S- with Shift, L- with
+//               left Amiga (L-v, L-b: the left, right button of a requester)
 //   n count name     the key count times
 //   m x y       pointer to a place on the screen, y in half lines;  c   click there
 //   d, u        the button down, and up again (m between them drags)
 //   o x y dir|name   as if Workbench dropped that file at x y in the window
+//   e bytes     use up the memory, all but so much;  r   give it back
+//   a name      note the free memory, its largest block, and the least of
+//               both since the last "a" (in result.txt)
+//   l n   and  z     do the lines between them n times
+//   q tenths    wait until a question is on the screen, but no longer
 //   w tenths    wait;  s   hold still for a screenshot
 //   x option value   change WinUAE's configuration: floppy1 "FILE" inserts a
 //               disk into DF1:, floppy1 "" takes it out
@@ -1424,11 +1430,15 @@ done:
 #include <devices/inputevent.h>
 #include <devices/timer.h>
 #include <exec/tasks.h>
+#include <exec/memory.h>
 #include <graphics/gfxbase.h>
+#include <intuition/intuitionbase.h>
 #include <proto/graphics.h>
+#include "fm_str.h"
 
 static char keys_text[4000];
 static volatile int keys_done;
+static ULONG *keys_eaten;
 static UWORD keys_held; // the mouse button, while "d" holds it
 static struct MsgPort keys_mark;
 static int keys_mine;   // (a second File Manager leaves the script alone)
@@ -1438,11 +1448,36 @@ static struct MsgPort keys_port;
 static struct IOStdReq keys_io;
 static struct timerequest keys_tr;
 
+static ULONG low_free = ~0UL, low_big = ~0UL;
+static char meas[2000];
+static int nmeas;
+static void meas_num(ULONG v) {
+	char t[12]; int i = 0;
+	do t[i++] = (char)('0' + v % 10); while ((v /= 10));
+	meas[nmeas++] = ' ';
+	while (i) meas[nmeas++] = t[--i];
+}
+// Two commands used the shared path buffers at once (fm_ui.c).
+void fm_selftest_note(const char *a, const char *b) {
+	if (nmeas > 1800)
+		return;
+	nmeas = fm_append(meas, nmeas, sizeof(meas), "BUFFERS USED TWICE: ");
+	nmeas = fm_append(meas, nmeas, sizeof(meas), a);
+	nmeas = fm_append(meas, nmeas, sizeof(meas), " ");
+	nmeas = fm_append(meas, nmeas, sizeof(meas), b);
+	meas[nmeas++] = '\n';
+}
+
 static void keys_wait(ULONG tenths) {
-	keys_tr.tr_node.io_Command = TR_ADDREQUEST;
-	keys_tr.tr_time.tv_secs = tenths / 10;
-	keys_tr.tr_time.tv_micro = tenths % 10 * 100000;
-	DoIO((struct IORequest *)&keys_tr);
+	while (tenths--) {
+		ULONG f = AvailMem(MEMF_PUBLIC), l = AvailMem(MEMF_PUBLIC | MEMF_LARGEST);
+		if (f < low_free) low_free = f;
+		if (l < low_big) low_big = l;
+		keys_tr.tr_node.io_Command = TR_ADDREQUEST;
+		keys_tr.tr_time.tv_secs = 0;
+		keys_tr.tr_time.tv_micro = 100000;
+		DoIO((struct IORequest *)&keys_tr);
+	}
 }
 
 static void keys_event(UBYTE cls, UWORD code, UWORD qual, WORD x, WORD y) {
@@ -1528,7 +1563,8 @@ static void keys_named(const char *p, int count) {
 	UWORD qual = 0;
 	int i, k, raw = -1, shift = 0;
 	for (; p[1] == '-' && p[2] > ' '; p += 2)
-		qual |= p[0] == 'A' ? IEQUALIFIER_RCOMMAND : IEQUALIFIER_LSHIFT;
+		qual |= p[0] == 'A' ? IEQUALIFIER_RCOMMAND
+			: p[0] == 'L' ? IEQUALIFIER_LCOMMAND : IEQUALIFIER_LSHIFT;
 	for (i = 0; p[1] > ' ' && i < (int)(sizeof(named) / sizeof(named[0])); i++) {
 		for (k = 0; named[i].name[k] && named[i].name[k] == p[k]; k++)
 			;
@@ -1544,8 +1580,8 @@ static void keys_named(const char *p, int count) {
 }
 
 static void keys_run(void) {
-	const char *p = keys_text;
-	int n, sh;
+	const char *p = keys_text, *loop = p;
+	int n, sh, loops = 0;
 
 	keys_port.mp_Node.ln_Type = NT_MSGPORT;
 	keys_port.mp_SigBit = (UBYTE)AllocSignal(-1);
@@ -1603,6 +1639,62 @@ static void keys_run(void) {
 			keys_press(0x60, 0); // a Shift alone
 			break;
 		}
+		case 'a': // what is free now, and the least since the last one
+			while (*p >= ' ' && nmeas < 1900)
+				meas[nmeas++] = *p++;
+			meas_num(AvailMem(MEMF_PUBLIC));
+			meas_num(AvailMem(MEMF_PUBLIC | MEMF_LARGEST));
+			meas_num(low_free);
+			meas_num(low_big);
+			meas[nmeas++] = '\n';
+			low_free = low_big = ~0UL;
+			break;
+		case 'e': { // eat the memory, all but n bytes
+			void *keep = AllocMem((ULONG)(n = keys_num(&p)), MEMF_CHIP);
+			ULONG sz;
+			for (sz = 262144; sz >= 32; sz >>= 1) {
+				ULONG *b;
+				while ((b = (ULONG *)AllocMem(sz, MEMF_PUBLIC)) != 0) {
+					b[0] = (ULONG)keys_eaten;
+					b[1] = sz;
+					keys_eaten = b;
+				}
+			}
+			if (keep)
+				FreeMem(keep, (ULONG)n);
+			break;
+		}
+		case 'r': // and give it back
+			while (keys_eaten) {
+				ULONG *b = keys_eaten;
+				keys_eaten = (ULONG *)b[0];
+				FreeMem(b, b[1]);
+			}
+			break;
+		case 'q': { // a requester sits in the corner of the screen
+			extern struct IntuitionBase *IntuitionBase;
+			for (n = keys_num(&p); n > 0; n--) {
+				struct Window *w;
+				Forbid();
+				w = IntuitionBase->ActiveWindow;
+				if (w && w->LeftEdge == 0 && w->TopEdge == 0
+				    && w->IDCMPFlags && w->Height < 100)
+					n = 0;
+				Permit();
+				keys_wait(n ? 1 : 5);
+			}
+			break;
+		}
+		case 'l':
+			loops = keys_num(&p);
+			while (*p && *p != '\n')
+				p++;
+			loop = p;
+			break;
+		case 'z':
+			if (--loops > 0)
+				p = loop;
+			break;
 		case 'w': keys_wait((ULONG)keys_num(&p)); break;
 		case 's': keys_wait(25); break;
 		case 'x': keys_uae(p); break;
@@ -1670,6 +1762,11 @@ void fm_selftest_keys_end(void) {
 			t[9 + i] = "0123456789ABCDEF"[keys_trap >> (12 - 4 * i) & 15];
 		t[21] = (char)('0' + keys_uae_result % 10);
 		Write(fh, (APTR)t, sizeof(t) - 1);
+		memcpy(meas + nmeas, "stack", 5);
+		nmeas += 5;
+		meas_num(fm_sys_stack_peak());
+		meas[nmeas++] = '\n';
+		Write(fh, (APTR)meas, nmeas);
 		Close(fh);
 	}
 }

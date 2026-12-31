@@ -1,0 +1,26 @@
+w 60
+k A-l
+n 40 bs
+t LONG:big
+k ret
+w 130
+k A-a
+w 10
+k A-c
+w 20
+k A-l
+n 40 bs
+t LONG:deep/xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx/yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy/zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz
+k ret
+w 150
+k A-v
+w 80
+s
+k A-n
+w 20
+n 8 bs
+t a_drawer_name_that_makes_the_path_much_too_long_for_amigados_and_us_all
+k ret
+w 40
+s
+k A-q

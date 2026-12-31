@@ -542,11 +542,11 @@ static int lock_path(BPTR lock, char *out) {
 // disk and takes "DF1:" for the disk it copies, in another drive: that is
 // not what was asked for.
 static int lock_location(const char *typed, BPTR lock, char *out) {
-	char p[FM_MAX_NAME], dev[FM_MAX_DEV];
+	char p[FM_VOL_NAME], dev[FM_MAX_DEV];
 	int i, r = lock_path(lock, out);
 	if (r)
 		return r;
-	for (i = 0; typed[i] && typed[i] != ':' && i < FM_MAX_NAME - 1; i++)
+	for (i = 0; typed[i] && typed[i] != ':' && i < FM_VOL_NAME - 1; i++)
 		p[i] = typed[i];
 	p[i] = 0;
 	if (fm_doslist_is_drive(p) && fm_doslist_lock_id((LONG)lock, dev)
@@ -554,6 +554,50 @@ static int lock_location(const char *typed, BPTR lock, char *out) {
 		return FM_ERR_NOTFOUND;
 	fm_volume_fix((LONG)lock, out);
 	return 0;
+}
+
+// A floppy's type tells. Others may lie: RAM: and a PC folder say they are
+// old AmigaDOS disks and take 107. There, a file with the longest name shows
+// what is left of it.
+static int fm_ados_name_max(const char *path) {
+	static struct InfoData inf __attribute__((aligned(4)));
+	static char t[FM_MAX_PATH];
+	char dev[FM_MAX_DEV];
+	int n, i, r = 0;
+	APTR old = fm_sys_quiet();
+	BPTR l = Lock((CONST_STRPTR)path, ACCESS_READ), f;
+
+	if (!l) {
+		fm_sys_loud(old);
+		return fail_ioerr();
+	}
+	if (fm_doslist_lock_id((LONG)l, dev) && dev[0]
+	    && fm_doslist_drive_kind(dev) == FM_DRIVE_FLOPPY)
+		r = Info(l, &inf) && (inf.id_DiskType & 0xFF) >= 6 ? 106 : 30;
+	UnLock(l);
+	if (!r) {
+		r = 30; // when it cannot be found out, what every disk takes
+		for (n = 0; path[n] && path[n] != ':'; n++)
+			;
+		n++; // at the top of the volume: a deep path leaves no room
+		memcpy(t, path, (unsigned long)n);
+		i = fm_append(t, n, sizeof(t), "FileManager.name-test.");
+		while (i < n + FM_MAX_NAME - 1)
+			t[i++] = 'x';
+		t[i] = 0;
+		f = Open((CONST_STRPTR)t, MODE_NEWFILE);
+		if (f) {
+			Close(f);
+			l = Lock((CONST_STRPTR)t, ACCESS_READ);
+			if (l && Examine(l, &stat_fib))
+				r = (int)strlen((const char *)stat_fib.fib_FileName);
+			if (l)
+				UnLock(l);
+			DeleteFile((CONST_STRPTR)t);
+		}
+	}
+	fm_sys_loud(old);
+	return r;
 }
 
 static int fm_ados_canonical(const char *in, char *out) {
@@ -619,7 +663,7 @@ static int fm_ados_canonical(const char *in, char *out) {
 	return err;
 }
 
-static int fm_ados_roots(char name[][FM_MAX_NAME], char dev[][FM_MAX_DEV],
+static int fm_ados_roots(char name[][FM_VOL_NAME], char dev[][FM_MAX_DEV],
 			 ULONG id[], int max) {
 	return fm_doslist_volumes(name, dev, id, max);
 }
@@ -653,6 +697,7 @@ const struct fm_provider_ops fm_amigados_ops = {
 	.get_comment = fm_ados_get_comment,
 	.set_comment = fm_ados_set_comment,
 	.volinfo = fm_ados_volinfo,
+	.name_max = fm_ados_name_max,
 	.roots = fm_ados_roots, // mounted volumes from the DosList
 	.empty_drives = fm_ados_empty_drives,
 	.drive_kind = fm_doslist_drive_kind, // from the drive's device node

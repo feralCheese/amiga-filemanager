@@ -1,0 +1,66 @@
+w 60
+k A-l
+n 40 bs
+t LONG:all
+k ret
+w 130
+k A-a
+w 10
+k A-c
+w 20
+k A-l
+n 40 bs
+t CARD:ol
+k ret
+w 130
+k A-v
+w 250
+s
+k A-v
+w 100
+s
+k s
+w 200
+s
+k A-n
+w 20
+n 8 bs
+t a_name_of_exactly_forty_characters_12345
+k ret
+w 30
+s
+k A-l
+n 40 bs
+t LONG:icon
+k ret
+w 130
+k A-a
+w 10
+k A-c
+w 20
+k A-l
+n 40 bs
+t CARD:oz
+k ret
+w 130
+k A-v
+w 150
+s
+k A-l
+n 40 bs
+t LONG:all
+k ret
+w 130
+k A-a
+w 10
+k A-c
+w 20
+k A-l
+n 40 bs
+t RAM:
+k ret
+w 120
+k A-v
+w 150
+s
+k A-q

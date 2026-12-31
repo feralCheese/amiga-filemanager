@@ -1,0 +1,32 @@
+w 60
+k A-l
+n 40 bs
+t LONG:all
+k ret
+w 130
+k A-a
+w 10
+k A-c
+w 20
+k A-l
+n 40 bs
+t RAM:
+k ret
+w 150
+s
+k A-v
+w 150
+s
+k A-a
+w 10
+k A-c
+w 20
+k A-l
+n 40 bs
+t LONG:out
+k ret
+w 130
+k A-v
+w 150
+s
+k A-q

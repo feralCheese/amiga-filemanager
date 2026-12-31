@@ -168,9 +168,9 @@ static void target_of(const char *loc, char *out) {
 static void hold_root(void) {
 	struct Process *me = (struct Process *)FindTask(0);
 	APTR win = me->pr_WindowPtr;
-	char r[FM_MAX_NAME + 1], dev[FM_DEV_NAME];
+	char r[FM_VOL_NAME + 1], dev[FM_DEV_NAME];
 	int i;
-	for (i = 0; watched[i] && watched[i] != ':' && i < FM_MAX_NAME - 1; i++)
+	for (i = 0; watched[i] && watched[i] != ':' && i < FM_VOL_NAME - 1; i++)
 		r[i] = watched[i];
 	if (watched[i] != ':')
 		return;

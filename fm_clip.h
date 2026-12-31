@@ -48,6 +48,7 @@ int fm_clip_write_end(void);
 // e.g. text from another program); then read head->count entries; end
 // releases the clip. Returns 0 or FM_ERR_*.
 int fm_clip_read_begin(struct fm_clip_head *head);
+ULONG fm_clip_records(void);
 int fm_clip_read_entry(struct fm_clip_entry *e);
 void fm_clip_read_end(void);
 

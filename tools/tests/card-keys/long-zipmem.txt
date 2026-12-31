@@ -1,0 +1,42 @@
+w 60
+k A-l
+n 40 bs
+t CARD:L/L.zip
+k ret
+w 150
+k A-a
+w 10
+k A-c
+w 20
+k A-l
+n 40 bs
+t CARD:oz
+k ret
+w 80
+e 31000
+w 5
+k A-v
+w 80
+s
+r
+w 5
+k A-v
+w 450
+s
+k A-l
+n 40 bs
+t CARD:b
+k ret
+w 80
+k A-a
+w 10
+e 24000
+k A-p
+w 30
+s
+k ret
+w 60
+s
+r
+w 5
+k A-q

@@ -6,6 +6,7 @@
 #include "fm_tree.h"
 #include "fm_prefs.h"
 #include "fm_ops.h"
+#include "fm_name.h"
 #include "fm_sys.h"
 #include "fm_volume.h"
 
@@ -27,7 +28,7 @@
 #define MAX_VOLUMES 16
 
 struct tnode {
-	char name[FM_MAX_NAME];  // volume name (no ':') or directory name
+	struct fm_kname name;    // volume (no ':') or directory: read with NM()
 	char dev[FM_MAX_DEV];    // volumes: drive ("DF0"), else ""
 	UWORD parent, child, next;
 	UBYTE depth, flags;
@@ -56,6 +57,7 @@ static int drive_of(UWORD n) {
 }
 
 static struct tnode *nodes;  // carved from FM_POOL_TREE
+#define NM(n) fm_name_of(&nodes[n].name)
 static UWORD *visible;       // flattened rows, rebuilt on each change
 static UWORD nmax, nused, free_head, nvisible;
 static UWORD selected, top_row;
@@ -103,6 +105,7 @@ static void node_free_tree(UWORD n) {
 		node_free_tree(c);
 		c = next;
 	}
+	fm_name_drop(&nodes[n].name);
 	nodes[n].next = free_head;
 	free_head = n;
 	nused--;
@@ -116,7 +119,7 @@ UWORD fm_tree_nodes_max(void) { return nmax; }
 static UWORD find_child(UWORD parent, const char *name) {
 	UWORD c;
 	for (c = nodes[parent].child; c != NONE; c = nodes[c].next)
-		if (name_cmp(nodes[c].name, name) == 0)
+		if (name_cmp(NM(c), name) == 0)
 			return c;
 	return NONE;
 }
@@ -124,17 +127,14 @@ static UWORD find_child(UWORD parent, const char *name) {
 // Insert a new child in name order. Returns NONE when out of nodes.
 static UWORD add_child(UWORD parent, const char *name) {
 	UWORD n = node_alloc(), *link;
-	int i;
 
 	if (n == NONE)
 		return NONE;
-	for (i = 0; i < FM_MAX_NAME - 1 && name[i]; i++)
-		nodes[n].name[i] = name[i];
-	nodes[n].name[i] = 0;
+	fm_name_keep(0, &nodes[n].name, name);
 	nodes[n].parent = parent;
 	nodes[n].depth = (UBYTE)(nodes[parent].depth + 1);
 	link = &nodes[parent].child;
-	while (*link != NONE && name_cmp(nodes[*link].name, name) < 0)
+	while (*link != NONE && name_cmp(NM(*link), name) < 0)
 		link = &nodes[*link].next;
 	nodes[n].next = *link;
 	*link = n;
@@ -184,13 +184,13 @@ static void node_path(UWORD n, char *out) {
 			// Volume roots are "Name:"; later parts are joined with
 			// '/' by fm_path_join (none after a ':').
 			int l = 0;
-			const char *v = nodes[c].name;
+			const char *v = NM(c);
 			while (*v && l < FM_MAX_PATH - 2)
 				out[l++] = *v++;
 			out[l++] = ':';
 			out[l] = 0;
 		} else {
-			fm_path_join(out, out, nodes[c].name);
+			fm_path_join(out, out, NM(c));
 			if (nodes[c].flags & TN_ARCHIVE) {
 				// Its contents are "<file>/...": the node is the
 				// location inside, not the file.
@@ -247,6 +247,8 @@ int fm_tree_reveal(const char *path) {
 		comp[k] = 0;
 		if (path[i] == '/')
 			i++;
+		else if (path[i])
+			return 0; // no name is that long
 		if (!k)
 			continue;
 		expand(n); // reads the level if it has not been read yet
@@ -353,11 +355,11 @@ static int load_children(UWORD n) {
 
 // What the last load_volumes() changed (fm_tree_refresh_volumes).
 static int vol_changed, vol_moved;
-static char vol_added[FM_MAX_NAME], vol_removed[FM_MAX_NAME];
+static char vol_added[FM_VOL_NAME], vol_removed[FM_VOL_NAME];
 
 static void copy_name(char *dst, const char *src) {
 	int i;
-	for (i = 0; i < FM_MAX_NAME - 1 && src[i]; i++)
+	for (i = 0; i < FM_VOL_NAME - 1 && src[i]; i++)
 		dst[i] = src[i];
 	dst[i] = 0;
 }
@@ -368,7 +370,7 @@ static UWORD find_root(const char *name, int nodisk) {
 	UWORD c;
 	for (c = nodes[0].child; c != NONE; c = nodes[c].next)
 		if (!(nodes[c].flags & TN_NODISK) == !nodisk
-		    && name_cmp(nodes[c].name, name) == 0)
+		    && name_cmp(NM(c), name) == 0)
 			return c;
 	return NONE;
 }
@@ -417,8 +419,8 @@ static void load_volumes(void) {
 				if (c != NONE && (nodes[c].flags & TN_SEEN))
 					c = NONE;
 			}
-			if (c != NONE && name_cmp(nodes[c].name, r[i].name)) {
-				copy_name(nodes[c].name, r[i].name);
+			if (c != NONE && name_cmp(NM(c), r[i].name)) {
+				fm_name_keep(0, &nodes[c].name, r[i].name);
 				vol_moved = vol_changed = 1;
 			}
 		}
@@ -460,7 +462,7 @@ static void load_volumes(void) {
 		if (!(nodes[c].flags & TN_SEEN)) {
 			vol_changed = 1;
 			if (!(nodes[c].flags & TN_NODISK) && !vol_removed[0])
-				copy_name(vol_removed, nodes[c].name);
+				copy_name(vol_removed, NM(c));
 			remove_child(c);
 		}
 	}
@@ -502,7 +504,7 @@ int fm_tree_node_drive(UWORD n, char *dev) {
 
 // Select the volume called name in drive dev. 0 if it is not there (yet).
 int fm_tree_select_drive(const char *dev, const char *name) {
-	char v[FM_MAX_NAME];
+	char v[FM_VOL_NAME];
 	UWORD c;
 	for (c = nodes[0].child; c != NONE; c = nodes[c].next)
 		if (!(nodes[c].flags & TN_NODISK)
@@ -519,10 +521,10 @@ int fm_tree_selected_disk(void) {
 }
 
 ULONG fm_tree_path_id(const char *path) {
-	char nm[FM_MAX_NAME];
+	char nm[FM_VOL_NAME];
 	const struct vol_info *v;
 	int i;
-	for (i = 0; path[i] && path[i] != ':' && i < FM_MAX_NAME - 1; i++)
+	for (i = 0; path[i] && path[i] != ':' && i < FM_VOL_NAME - 1; i++)
 		nm[i] = path[i];
 	nm[i] = 0;
 	v = path[i] == ':' ? vol_of(find_root(nm, 0)) : 0;
@@ -530,9 +532,9 @@ ULONG fm_tree_path_id(const char *path) {
 }
 
 int fm_tree_path_disk(const char *path) {
-	char nm[FM_MAX_NAME];
+	char nm[FM_VOL_NAME];
 	int i;
-	for (i = 0; path[i] && path[i] != ':' && i < FM_MAX_NAME - 1; i++)
+	for (i = 0; path[i] && path[i] != ':' && i < FM_VOL_NAME - 1; i++)
 		nm[i] = path[i];
 	nm[i] = 0;
 	if (path[i] != ':')
@@ -873,16 +875,17 @@ static void draw_ticon(WORD x, WORD y, WORD h, int kind, UBYTE fg, int sel) {
 }
 
 // A node's label: "Name", "Work: (DH0:)", "!" after an unreadable one.
-static int label_of(UWORD n, char *line) { // line: 80 bytes
+#define LABEL (FM_MAX_NAME + 20)
+static int label_of(UWORD n, char *line) { // line: LABEL bytes
 	int len = 0;
-	const char *s = nodes[n].name, *d;
-	char v[FM_MAX_NAME];
+	const char *s = NM(n), *d;
+	char v[FM_VOL_NAME];
 	// A disk reached by its drive, as another one has its name too.
 	if ((nodes[n].flags & (TN_VOLUME | TN_NODISK)) == TN_VOLUME
-	    && name_cmp(nodes[n].name, nodes[n].dev) == 0
+	    && name_cmp(NM(n), nodes[n].dev) == 0
 	    && fm_volume_name(nodes[n].dev, v))
 		s = v;
-	for (; *s && len < 60; s++)
+	for (; *s && len < FM_MAX_NAME; s++)
 		line[len++] = *s;
 	if (nodes[n].flags & TN_VOLUME)
 		line[len++] = ':';
@@ -890,13 +893,13 @@ static int label_of(UWORD n, char *line) { // line: 80 bytes
 		line[len++] = ' ';
 		line[len++] = '(';
 		for (d = fm_disk_state_text(fm_tree_node_disk(n));
-		     *d && len < 76; d++)
+		     *d && len < LABEL - 4; d++)
 			line[len++] = *d;
 		line[len++] = ')';
 	} else if (nodes[n].dev[0]) {
 		line[len++] = ' ';
 		line[len++] = '(';
-		for (d = nodes[n].dev; *d && len < 76; d++)
+		for (d = nodes[n].dev; *d && len < LABEL - 4; d++)
 			line[len++] = *d;
 		line[len++] = ':';
 		line[len++] = ')';
@@ -908,7 +911,7 @@ static int label_of(UWORD n, char *line) { // line: 80 bytes
 }
 
 static void draw_row(int row, UWORD n) {
-	static char line[80];
+	static char line[LABEL];
 	struct IntuiText t;
 	WORD y = (WORD)(py + row * rh), ym = (WORD)(y + rh / 2);
 	WORD yt = (WORD)(y + (rh - th) / 2); // text and icon, centred
@@ -996,7 +999,7 @@ static void row_paint(int row, UWORD n, int unbox) {
 
 // Widest expanded row against the width: maxcol, and hcol kept in range.
 static void measure(void) {
-	static char line[80];
+	static char line[LABEL];
 	LONG widest = 0, w;
 	int i;
 	for (i = 0; i < nvisible; i++) {
@@ -1202,10 +1205,7 @@ UWORD fm_tree_node_at(WORD x, WORD y) {
 }
 
 void fm_tree_set_root_name(const char *name) {
-	int i;
-	for (i = 0; i < FM_MAX_NAME - 1 && name[i]; i++)
-		nodes[0].name[i] = name[i];
-	nodes[0].name[i] = 0;
+	fm_name_keep(0, &nodes[0].name, name);
 }
 
 int fm_tree_click(WORD x, WORD y) {
@@ -1315,10 +1315,13 @@ int fm_tree_gadget(ULONG cls, APTR address) {
 }
 
 void fm_tree_detach(void) {
+	UWORD n;
 	if (hsb_added && twin) {
 		RemoveGadget(twin, &hsb);
 		RemoveGadget(twin, &vsb);
 	}
 	hsb_added = 0;
 	twin = 0;
+	for (n = 0; n < nmax; n++) // (a free node has no name)
+		fm_name_drop(&nodes[n].name);
 }
