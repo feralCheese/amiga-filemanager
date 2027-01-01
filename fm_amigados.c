@@ -26,13 +26,12 @@
                             | FM_PROT_DELETE)
 
 struct ados_dir {
-	BPTR lock; // 0 = slot free
+	BPTR lock;
 	// The FIB must be longword aligned for dos.library (the m68k ABI only
 	// aligns LONGs to 2).
 	struct FileInfoBlock fib __attribute__((aligned(4)));
 };
 
-static struct ados_dir dirs[FM_ADOS_MAX_DIRS] __attribute__((aligned(4)));
 static struct FileInfoBlock stat_fib __attribute__((aligned(4)));
 static struct FileInfoBlock link_fib __attribute__((aligned(4)));
 static BPTR files[FM_ADOS_MAX_FILES]; // open file handles, 0 = slot free
@@ -159,21 +158,16 @@ static void fib_to_entry(const struct FileInfoBlock *fib, struct fm_entry *e) {
 }
 
 struct fm_file *fm_ados_opendir(const char *path) {
-	struct ados_dir *d = 0;
-	int i;
+	struct ados_dir *d = fm_mem_alloc(sizeof(*d)); // (longword aligned)
 
-	for (i = 0; i < FM_ADOS_MAX_DIRS; i++)
-		if (!dirs[i].lock) {
-			d = &dirs[i];
-			break;
-		}
 	if (!d) {
-		fail(FM_ERR_NOMEM); // handle table full
+		fail(FM_ERR_NOMEM);
 		return 0;
 	}
 	d->lock = Lock((CONST_STRPTR)path, ACCESS_READ);
 	if (!d->lock) {
 		fail_ioerr();
+		fm_mem_free(d, sizeof(*d));
 		return 0;
 	}
 	// Examine() the lock itself; it must be a directory to list it.
@@ -186,7 +180,7 @@ struct fm_file *fm_ados_opendir(const char *path) {
 		if (!bad)
 			return (struct fm_file *)d;
 		UnLock(d->lock);
-		d->lock = 0;
+		fm_mem_free(d, sizeof(*d));
 		return 0;
 	}
 }
@@ -194,7 +188,7 @@ struct fm_file *fm_ados_opendir(const char *path) {
 LONG fm_ados_readdir(struct fm_file *f, struct fm_entry *e) {
 	struct ados_dir *d = (struct ados_dir *)f;
 
-	if (!d || !d->lock)
+	if (!d)
 		return FM_ERR_IO;
 	if (!ExNext(d->lock, &d->fib)) {
 		if (IoErr() == ERROR_NO_MORE_ENTRIES)
@@ -230,10 +224,10 @@ LONG fm_ados_readdir(struct fm_file *f, struct fm_entry *e) {
 int fm_ados_closedir(struct fm_file *f) {
 	struct ados_dir *d = (struct ados_dir *)f;
 
-	if (!d || !d->lock)
+	if (!d)
 		return FM_ERR_IO;
 	UnLock(d->lock);
-	d->lock = 0;
+	fm_mem_free(d, sizeof(*d));
 	return 0;
 }
 

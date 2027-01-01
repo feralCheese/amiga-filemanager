@@ -80,14 +80,13 @@ int fm_op_delete(const char *path, int force, struct fm_progress *pr);
 
 // Totals of a drawer's contents for the Properties card, walked a few
 // entries per step (the card stays responsive and can stop it). Archives
-// inside count as files. Nesting deeper than FM_TALLY_DEPTH levels is not
-// walked (partial = 1).
-#define FM_TALLY_DEPTH 6
+// inside count as files. Goes FM_MAX_DEPTH levels below the drawer.
 struct fm_tally {
 	ULONG files, dirs; // everything below the drawer
 	ULONG bytes;       // sum of file sizes
 	ULONG disk;        // sum of sizes on disk (files and drawers)
 	UBYTE partial;     // some levels/drawers could not be read
+	UBYTE deep;        // FM_MAX_DEPTH levels are not enough for it
 };
 // Start at the drawer path: 0 or FM_ERR_*.
 int fm_tally_begin(const char *path);

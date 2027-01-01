@@ -24,6 +24,10 @@
 // fm_path_join() refuses it: it was cut, and could be another object's.
 #define FM_NAME_CUT  1  // longer than FM_MAX_NAME - 1 (in an archive)
 #define FM_NAME_LOST 2  // no memory to keep it (fm_name)
+// Levels of drawers in each other that a command goes through, the one it
+// starts with included. It holds a listing open for each (change
+// deep-drawers); one more is where it stands.
+#define FM_MAX_DEPTH 32
 #define FM_MAX_DEV 8   // device name of a root ("DF0"), see roots()
 #define FM_MAX_COMMENT 80 // an object's comment with its NUL (fib_Comment)
 
@@ -83,6 +87,7 @@ enum fm_err {
 	FM_ERR_WPROT = -16,   // the disk is write-protected
 	FM_ERR_ROOM = -15,    // no room to write an archive anew: it takes
 	                      // fm_arc_need_kb of free space
+	FM_ERR_DEEP = -17,    // more than FM_MAX_DEPTH drawers in each other
 };
 
 struct fm_provider; // opaque; registered implementations (amigados, zip, ...)

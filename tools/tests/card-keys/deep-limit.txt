@@ -1,0 +1,102 @@
+w 40
+i 300
+k A-l
+n 60 bs
+t DEEP:z33.zip
+k ret
+i 600
+k A-a
+w 5
+k A-c
+i 100
+k A-l
+n 60 bs
+t Other:
+k ret
+i 600
+k A-v
+i 6000
+s
+k A-l
+n 60 bs
+t DEEP:t33
+k ret
+i 600
+k A-a
+w 5
+k A-x
+i 100
+k A-l
+n 60 bs
+t Other:
+k ret
+i 600
+k A-v
+i 6000
+s
+k A-l
+n 60 bs
+t DEEP:t33
+k ret
+i 600
+k A-a
+w 5
+k A-p
+q 100
+s
+k ret
+i 1500
+s
+k A-l
+n 60 bs
+t DEEP:t33
+k ret
+i 600
+k A-a
+w 5
+k A-x
+i 100
+k A-l
+n 60 bs
+t DEEP:o3
+k ret
+i 600
+k A-v
+i 6000
+s
+k A-l
+n 60 bs
+t DEEP:o3
+k ret
+i 600
+k A-a
+w 5
+k A-s
+w 800
+s
+k esc
+w 20
+k A-l
+n 60 bs
+t DEEP:o3
+k ret
+i 600
+k A-f
+q 100
+n 20 bs
+t f*
+k ret
+q 100
+k L-v
+i 1200
+s
+k A-l
+n 60 bs
+t Other:
+k ret
+i 600
+o 400 200 DEEP:o3|d01
+w 30
+i 1500
+s
+k A-q

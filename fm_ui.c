@@ -650,6 +650,8 @@ static void draw_status(void) {
 			n = fm_bn((LONG)fm_pane_count());
 			n = fm_bs(" shown)");
 		}
+		if (fm_find_skipped())
+			n = fm_bs(" (incomplete)");
 	} else {
 	n = (fm_bat(line, max), // (room behind it for the counts)
 	     fm_bname(cur_path[0] ? cur_path : fm_prefs_computer_name(), 50));
@@ -1311,14 +1313,18 @@ static int icon_rename(const char *from, const char *to) {
 // copies.
 // Inside an archive is a volume of its own (change changing-archives), so that
 // a plain drop never takes something out of one.
+static int one_place(const char *src, const char *dest) {
+	if (fm_op_in_archive(src) || fm_op_in_archive(dest))
+		return fm_op_same_archive(src, dest);
+	return fm_wb_same_volume(src, dest);
+}
+
 static int decide_move(UWORD qual, const char *src, const char *dest) {
 	if (qual & (IEQUALIFIER_LSHIFT | IEQUALIFIER_RSHIFT))
 		return 1;
 	if (qual & IEQUALIFIER_CONTROL)
 		return 0;
-	if (fm_op_in_archive(src) || fm_op_in_archive(dest))
-		return fm_op_same_archive(src, dest);
-	return fm_wb_same_volume(src, dest);
+	return one_place(src, dest);
 }
 
 // ---- counting what a batch will do -------------------------------------------
@@ -1333,6 +1339,7 @@ static int decide_move(UWORD qual, const char *src, const char *dest) {
 static ULONG *bcnt;            // per source entry: items, bytes
 static ULONG bcnt_n, bcnt_cap; // entries counted / allocated
 static ULONG snap_items, snap_bytes;
+static UBYTE bcnt_part;        // too deep to count all of it
 
 static void bcnt_free(void) {
 	if (bcnt)
@@ -1348,11 +1355,26 @@ static void bcnt_start(ULONG entries) {
 		bcnt_cap = bcnt ? entries : 0;
 	}
 	snap_items = snap_bytes = 0;
+	bcnt_part = 0;
 }
 
-// One source entry: itself plus everything below it. 1 = cancelled.
+// Is moving the object path (e) into dest only a new name for it? Not with a
+// drawer of that name there: then the contents go one by one.
+static int only_renamed(const char *path, const struct fm_entry *e,
+			const char *dest) {
+	const struct fm_provider_ops *p = fm_provider_for_path(dest);
+	struct fm_entry x;
+	return one_place(path, dest) && p
+	       && fm_path_join(icon_buf, dest, (const char *)e->name) == 0
+	       && p->stat(icon_buf, &x) == FM_ERR_NOTFOUND;
+}
+
+// One source entry: itself plus everything below it. dest: where it will be
+// copied or moved to, 0 = nowhere. 0, FM_ERR_CANCEL, or FM_ERR_DEEP if it
+// cannot be done (change deep-drawers).
 static int count_entry(struct fm_progress *pr, const char *path,
-		       const struct fm_entry *e, ULONG *items, ULONG *bytes) {
+		       const struct fm_entry *e, ULONG *items, ULONG *bytes,
+		       const char *dest, int move) {
 	ULONG n = 1, b = e->is_dir ? 0 : e->size;
 
 	if (e->is_dir && fm_tally_begin(path) == 0) {
@@ -1365,10 +1387,14 @@ static int count_entry(struct fm_progress *pr, const char *path,
 			if (fm_progress_counting(pr, *items + 1 + t.files + t.dirs,
 						 *bytes + t.bytes)) {
 				fm_tally_end();
-				return 1;
+				return FM_ERR_CANCEL;
 			}
 		} while (more);
 		fm_tally_end();
+		if (t.deep && dest && !(move && only_renamed(path, e, dest)))
+			return FM_ERR_DEEP;
+		if (t.deep && !dest)
+			bcnt_part = 1;
 		n += t.files + t.dirs;
 		b = t.bytes;
 	}
@@ -1388,11 +1414,12 @@ static int count_entry(struct fm_progress *pr, const char *path,
 	bcnt_n++;
 	*items += n;
 	*bytes += b;
-	return fm_progress_counting(pr, *items, *bytes);
+	return fm_progress_counting(pr, *items, *bytes) ? FM_ERR_CANCEL : 0;
 }
 
-// Count the batch sources (forward order). 1 = cancelled.
-static int count_sources(struct fm_progress *pr, ULONG *items, ULONG *bytes) {
+// Count the batch sources (forward order). 0 or FM_ERR_* (see count_entry).
+static int count_sources(struct fm_progress *pr, ULONG *items, ULONG *bytes,
+			 const char *dest, int move) {
 	static char path[FM_MAX_PATH];
 	struct fm_entry e;
 	ULONG it = 0;
@@ -1405,8 +1432,9 @@ static int count_sources(struct fm_progress *pr, ULONG *items, ULONG *bytes) {
 			e.is_dir = 0;
 			e.size = 0;
 		}
-		if (count_entry(pr, path, &e, items, bytes))
-			return 1;
+		r = count_entry(pr, path, &e, items, bytes, dest, move);
+		if (r)
+			return r;
 	}
 	return 0;
 }
@@ -1464,7 +1492,7 @@ static int ui_clash(struct fm_progress *p, const char *dst,
 
 // Source entry k (in counting order) is done: counters to its share.
 static void snap(struct fm_progress *pr, ULONG k) {
-	if (k >= bcnt_n || k >= bcnt_cap)
+	if (k >= bcnt_n || k >= bcnt_cap || bcnt_part)
 		return;
 	snap_items += bcnt[2 * k];
 	snap_bytes += bcnt[2 * k + 1];
@@ -1535,9 +1563,8 @@ static void run_batch(int move, const char *dest_dir, const char *title,
 	fm_op_names_reset();
 	clash_reset(&pr);
 	pr.clash = ui_clash;
-	if (count_sources(&pr, &items, &bytes))
-		err = FM_ERR_CANCEL;
-	else
+	err = count_sources(&pr, &items, &bytes, dest_dir, move);
+	if (!err)
 		fm_progress_totals(&pr, items, pr.bytes_sum = bytes);
 	while (!err && (r = src_next(&idx, &e, src, move)) != 0) {
 		ULONG fk = backward ? total - 1 - k : k; // counting order
@@ -1653,10 +1680,9 @@ static void run_delete(void) {
 	fm_progress_begin(&pr, win, "Deleting", 0, 0);
 	{
 		ULONG items, bytes;
-		if (count_sources(&pr, &items, &bytes))
-			err = FM_ERR_CANCEL;
-		else
-			fm_progress_totals(&pr, items, 0); // the bar goes by items
+		err = count_sources(&pr, &items, &bytes, 0, 0);
+		if (!err)
+			fm_progress_totals(&pr, bcnt_part ? 0 : items, 0); // the bar goes by items
 	}
 	while (!err && (r = src_next(&idx, &e, path, 1)) != 0) {
 		ULONG fk = tsrc[0] || slist ? k : total - 1 - k;
@@ -2039,8 +2065,8 @@ static void cmd_paste(void) {
 			if (fm_path_join(src, from, ce.name) || !entry_of(src, &e)) {
 				memset(&e, 0, sizeof(e)); // gone: skipped later
 			}
-			if (count_entry(&pr, src, &e, &items, &bytes))
-				err = FM_ERR_CANCEL;
+			err = count_entry(&pr, src, &e, &items, &bytes, to,
+					  h.op == FM_CLIP_CUT);
 		}
 		fm_clip_read_end();
 		if (!err && fm_clip_read_begin(&h))
@@ -3411,7 +3437,7 @@ static void cmd_test(void) {
 		else // the archive itself (not an archive, no directory)
 			bad = (const char *)e.name;
 		n = (fm_bat(op_msg, sizeof(op_msg)), fm_bs("Test: "));
-		n = fm_bs(bad);
+		n = fm_bname(bad, 44);
 		n = fm_bs(" - ");
 		fm_bs(fm_err_text(err));
 	}
@@ -4695,6 +4721,8 @@ static void find_finished(int stopped) {
 	int n = (fm_bat(op_msg, sizeof(op_msg)), fm_bs(stopped ? "Search stopped: " : "Search done: "));
 	n = fm_bn((LONG)fm_find_found());
 	fm_bs(" found");
+	if (fm_find_skipped())
+		fm_bs(", some drawers not searched");
 	draw_status();
 }
 

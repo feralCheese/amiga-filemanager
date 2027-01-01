@@ -21,9 +21,7 @@
 
 #include "fm_provider.h"
 
-// Listings open at once (pane, tree, nested find levels). Each holds one
-// open handle on the archive file.
-#define FM_ZIP_MAX_DIRS 3
+// (Any number of listings may be open: see fm_src.)
 // Entries open for reading at once.
 #define FM_ZIP_MAX_FILES 2
 

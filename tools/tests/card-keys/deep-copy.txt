@@ -1,0 +1,54 @@
+w 40
+i 300
+k A-l
+n 60 bs
+t DEEP:z13.zip
+k ret
+i 600
+k A-a
+w 5
+k A-c
+i 100
+k A-l
+n 60 bs
+t DEEP:o1
+k ret
+i 600
+k A-v
+i 3000
+s
+k A-l
+n 60 bs
+t DEEP:l13.lha
+k ret
+i 600
+k A-a
+w 5
+k A-c
+i 100
+k A-l
+n 60 bs
+t DEEP:o2
+k ret
+i 600
+k A-v
+i 3000
+s
+k A-l
+n 60 bs
+t DEEP:t13
+k ret
+i 600
+k A-a
+w 5
+k A-c
+i 100
+k A-l
+n 60 bs
+t DEEP:o3
+k ret
+i 600
+k A-v
+i 3000
+s
+k A-q

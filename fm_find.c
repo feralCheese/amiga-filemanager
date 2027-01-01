@@ -1,9 +1,9 @@
 // fm_find - streaming find-files (task 5.2). See fm_find.h.
 //
 // Depth-first walk with an explicit stack of open directory handles (no C
-// recursion, so the stack cost is fixed); depth is bounded by FIND_DEPTH
-// and, below that, by the provider's open-directory table - a directory
-// that cannot be opened is skipped, not fatal.
+// recursion, so the stack cost is fixed), FM_MAX_DEPTH levels below where it
+// starts. A directory that cannot be opened is skipped, not fatal; that it
+// was is remembered (fm_find_skipped).
 #include "support/gcc8_c_support.h"
 #include "fm_str.h"
 #include "fm_find.h"
@@ -11,7 +11,6 @@
 #include "fm_ops.h"
 #include "fm_pane.h"
 
-#define FIND_DEPTH 6     // directory levels open at once
 #define STEP_ENTRIES 4   // entries per fm_find_step
 
 struct frame {
@@ -19,17 +18,18 @@ struct frame {
 	UWORD len;           // path length to restore when popping
 };
 
-static struct frame stack[FIND_DEPTH];
+static struct frame stack[FM_MAX_DEPTH + 1];
 static int depth;
 static const struct fm_provider_ops *prov;
 static char path[FM_MAX_PATH];
 static UWORD root_len;
 static char pat[FM_MAX_NAME];
 static int recurse_on, active;
-static ULONG found;
+static ULONG found, skipped;
 
 int fm_find_active(void) { return active; }
 ULONG fm_find_found(void) { return found; }
+ULONG fm_find_skipped(void) { return skipped; }
 const char *fm_find_pattern(void) { return pat; }
 
 #define lower fm_lower
@@ -58,11 +58,11 @@ int fm_find_match(const char *p, const char *s) {
 // Open path as a new level; returns 1 if it was entered.
 static int push_dir(void) {
 	struct fm_file *d;
-	if (depth >= FIND_DEPTH)
-		return 0; // too deep: skip this branch
-	d = prov->opendir(path);
-	if (!d)
-		return 0; // unreadable (or no free handle): skip it
+	d = depth <= FM_MAX_DEPTH ? prov->opendir(path) : 0;
+	if (!d) { // too deep, unreadable, or no memory: skip this branch
+		skipped++;
+		return 0;
+	}
 	stack[depth].d = d;
 	stack[depth].len = (UWORD)strlen(path);
 	depth++;
@@ -98,7 +98,7 @@ int fm_find_start(const char *root, const char *pattern, int recurse) {
 	}
 	pat[o] = 0;
 	recurse_on = recurse;
-	found = 0;
+	found = skipped = 0;
 	push_dir();
 	if (!depth)
 		return prov->error();
@@ -115,6 +115,8 @@ int fm_find_step(void) {
 		LONG r = prov->readdir(f->d, &e);
 
 		if (r <= 0) { // this directory is done (or unreadable): pop it
+			if (r < 0)
+				skipped++;
 			prov->closedir(f->d);
 			depth--;
 			if (depth == 0) {
@@ -133,8 +135,9 @@ int fm_find_step(void) {
 		}
 		if (e.is_dir && recurse_on) {
 			int len = (int)strlen(path);
-			if (fm_path_join(path, path, (const char *)e.name) == 0
-				&& !push_dir())
+			if (fm_path_join(path, path, (const char *)e.name))
+				skipped++;
+			else if (!push_dir())
 				path[len] = 0; // not entered: restore the path
 		}
 	}

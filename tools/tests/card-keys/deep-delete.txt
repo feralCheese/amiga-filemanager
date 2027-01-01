@@ -1,0 +1,39 @@
+w 40
+i 300
+k A-l
+n 60 bs
+t DEEP:z100.zip
+k ret
+i 600
+k A-a
+w 5
+k A-d
+q 100
+k L-v
+i 6000
+s
+k A-l
+n 60 bs
+t DEEP:l100.lha
+k ret
+i 600
+k A-a
+w 5
+k A-d
+q 100
+k L-v
+i 6000
+s
+k A-l
+n 60 bs
+t DEEP:t100
+k ret
+i 600
+k A-a
+w 5
+k A-d
+q 100
+k L-v
+i 6000
+s
+k A-q

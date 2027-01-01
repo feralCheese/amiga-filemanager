@@ -1,0 +1,37 @@
+w 40
+i 300
+k A-l
+n 60 bs
+t DEEP:l32.lha
+k ret
+i 600
+k A-a
+w 5
+k A-c
+i 100
+k A-l
+n 60 bs
+t DEEP:o1
+k ret
+i 600
+k A-v
+i 6000
+s
+k A-l
+n 60 bs
+t DEEP:o1
+k ret
+i 600
+k A-a
+w 5
+k A-x
+i 100
+k A-l
+n 60 bs
+t Other:
+k ret
+i 600
+k A-v
+i 6000
+s
+k A-q

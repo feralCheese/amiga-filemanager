@@ -1,0 +1,23 @@
+w 40
+i 300
+a idle
+k A-l
+n 60 bs
+t DEEP:z13.zip
+k ret
+i 600
+k A-a
+w 5
+k A-c
+i 100
+k A-l
+n 60 bs
+t Other:
+k ret
+i 600
+a before
+k A-v
+i 6000
+a paste
+s
+k A-q

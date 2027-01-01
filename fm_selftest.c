@@ -232,20 +232,17 @@ static void test_big(void) {
 	     && !alien && r == 0) ? "\ntask2.2 big: PASS\n" : "\ntask2.2 big: FAIL\n");
 }
 
-// Handle table bound: FM_ADOS_MAX_DIRS opens succeed, the next fails, and
-// closing frees the slots again.
+// As many drawers open at once as the deepest walk needs.
 static void test_handles(void) {
-	struct fm_file *h[FM_ADOS_MAX_DIRS + 1];
+	static struct fm_file *h[FM_MAX_DEPTH + 1];
 	int i, ok = 1;
 
-	for (i = 0; i <= FM_ADOS_MAX_DIRS; i++)
+	for (i = 0; i <= FM_MAX_DEPTH; i++)
 		h[i] = fm_ados_opendir("DF0:");
-	for (i = 0; i < FM_ADOS_MAX_DIRS; i++)
+	for (i = 0; i <= FM_MAX_DEPTH; i++)
 		if (!h[i])
 			ok = 0;
-	if (h[FM_ADOS_MAX_DIRS])
-		ok = 0;
-	for (i = 0; i <= FM_ADOS_MAX_DIRS; i++)
+	for (i = 0; i <= FM_MAX_DEPTH; i++)
 		if (h[i])
 			fm_ados_closedir(h[i]);
 	h[0] = fm_ados_opendir("DF0:");

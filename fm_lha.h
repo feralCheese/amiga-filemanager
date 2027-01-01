@@ -26,10 +26,7 @@
 
 #include "fm_provider.h"
 
-// Listings open at once (pane, tree, find, and one per level while a tree
-// is copied out: as deep as AmigaDOS's FM_ADOS_MAX_DIRS). All listings and
-// entries of one archive share a single handle on the archive file.
-#define FM_LHA_MAX_DIRS 6
+// (Any number of listings may be open: see fm_src.)
 // Entries open for reading at once.
 #define FM_LHA_MAX_FILES 2
 

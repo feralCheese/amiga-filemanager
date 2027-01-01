@@ -20,6 +20,7 @@ int fm_find_step(void);
 void fm_find_stop(void);
 int fm_find_active(void);
 ULONG fm_find_found(void);     // matches so far
+ULONG fm_find_skipped(void);   // drawers it could not go through
 const char *fm_find_pattern(void);
 
 // 1 if name matches the wildcard pattern (exposed for tests).

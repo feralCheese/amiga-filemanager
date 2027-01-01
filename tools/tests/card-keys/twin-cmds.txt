@@ -54,7 +54,7 @@ k ret
 w 70
 k A-a
 k A-m
-w 40
+w 120
 m 324 121
 c
 n 40 bs

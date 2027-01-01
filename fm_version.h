@@ -5,8 +5,8 @@
 #pragma once
 
 #define FM_NAME    "File Manager"
-#define FM_VERSION "1.4.0"
-#define FM_DATE    "31.12.2026"
+#define FM_VERSION "1.4.1"
+#define FM_DATE    "01.01.2027"
 
 // The CPU this build is compiled for (task 7.2: three builds), and what it
 // needs to run (About's "Runs on:"). Both accelerated builds start on any

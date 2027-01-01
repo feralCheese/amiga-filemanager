@@ -24,6 +24,7 @@ n 60 bs
 t ARC:mv.zip/out
 k ret
 i 600
+w 250
 k A-a
 w 5
 k A-d

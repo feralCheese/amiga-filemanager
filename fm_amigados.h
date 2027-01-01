@@ -5,9 +5,7 @@
 
 #include "fm_provider.h"
 
-// Maximum directories open at once (nested walks, e.g. recursive search).
-// Handles come from a fixed table: no AllocMem per listing (design D5).
-#define FM_ADOS_MAX_DIRS 6
+// (Any number of directories may be open: each takes 264 bytes meanwhile.)
 // Maximum files open at once (a copy needs two; an archive being listed or
 // read through another provider holds one each).
 #define FM_ADOS_MAX_FILES 8

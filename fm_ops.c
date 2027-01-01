@@ -1,8 +1,9 @@
 // fm_ops - provider-neutral file operations (task 2.3). See fm_ops.h.
 //
 // Tree walks reuse two static path buffers (append a name, recurse, cut it
-// off again) so recursion costs only a small stack frame per level; the
-// depth is bounded by the providers' open-directory tables.
+// off again), and what they have to know about a drawer is allocated, so
+// recursion costs only a small stack frame per level. Where a listing stays
+// open for each level, FM_MAX_DEPTH bounds it.
 #include "support/gcc8_c_support.h"
 #include "fm_str.h"
 #include "fm_ops.h"
@@ -148,6 +149,7 @@ const char *fm_err_text(int err) {
 	case FM_ERR_FULL:       return "disk full";
 	case FM_ERR_INUSE:      return "in use";
 	case FM_ERR_ROOM:       return room_text();
+	case FM_ERR_DEEP:       return "drawers nested too deeply";
 	default:                return "I/O error";
 	}
 }
@@ -485,7 +487,7 @@ static int replace_file(const struct fm_entry *se, struct fm_progress *pr) {
 
 // Copy the single file src_buf -> dst_buf, asking about a clash.
 static int copy_file(const struct fm_entry *se, struct fm_progress *pr) {
-	struct fm_entry de;
+	static struct fm_entry de; // (part of copy_tree: not on the stack)
 	int err;
 	if (prov(dst_buf)->stat(dst_buf, &de) == 0) {
 		err = clash(pr, se, &de);
@@ -602,13 +604,22 @@ static int copy_data(const struct fm_entry *se, struct fm_progress *pr,
 	return 0;
 }
 
+// A drawer whose contents are being copied.
+struct level {
+	struct fm_file *d;
+	ULONG prot;  // its bits and date, for its copy when that is complete
+	UWORD year;
+	UBYTE month, day, hour, minute, second;
+	UBYTE merged;
+};
+static int depth; // drawers being copied, merged or tested, in each other
+
 // Copy the file or tree at src_buf to dst_buf.
 static int copy_tree(struct fm_progress *pr) {
 	const struct fm_provider_ops *ps = prov(src_buf), *pd = prov(dst_buf);
-	struct fm_entry se;
-	static struct fm_entry e; // (static: not used after a level below it)
-	struct fm_file *d;
-	int err, merged = 0;
+	static struct fm_entry se, e; // (static: not used after a level below)
+	struct level *k;
+	int err;
 	LONG r;
 
 	err = ps->stat(src_buf, &se);
@@ -617,23 +628,43 @@ static int copy_tree(struct fm_progress *pr) {
 	if (!se.is_dir)
 		return copy_file(&se, pr);
 
+	if (depth >= FM_MAX_DEPTH)
+		return fail_at(src_buf, FM_ERR_DEEP);
+	k = (struct level *)fm_mem_alloc(sizeof(*k));
+	if (!k)
+		return fail_at(src_buf, FM_ERR_NOMEM);
+	k->prot = se.prot;
+	k->year = se.year;
+	k->month = se.month;
+	k->day = se.day;
+	k->hour = se.hour;
+	k->minute = se.minute;
+	k->second = se.second;
+	k->merged = 0;
+	err = 0;
 	if (pd->stat(dst_buf, &e) == 0) { // the name is taken
 		if (!pr || !pr->clash || fm_path_same(src_buf, dst_buf))
-			return fail_at(dst_buf, FM_ERR_EXISTS);
-		if (!e.is_dir)
-			return skip(pr, FM_ERR_EXISTS); // a file has that name
-		merged = 1; // a drawer: the contents go into it
+			err = fail_at(dst_buf, FM_ERR_EXISTS);
+		else if (!e.is_dir)
+			err = skip(pr, FM_ERR_EXISTS); // a file has that name
+		k->merged = 1; // a drawer: the contents go into it
 	} else {
 		take_comment(ps, pd);
 		err = pd->mkdir(dst_buf);
 		if (err)
-			return fail_at(dst_buf, err);
-		keep_comment(pd, pr);
+			fail_at(dst_buf, err);
+		else
+			keep_comment(pd, pr);
 	}
-	d = ps->opendir(src_buf);
-	if (!d)
-		return fail_at(src_buf, ps->error());
-	while ((r = ps->readdir(d, &e)) > 0) {
+	if (!err) {
+		k->d = ps->opendir(src_buf);
+		if (!k->d)
+			err = fail_at(src_buf, ps->error());
+	}
+	if (err)
+		goto out;
+	depth++;
+	while ((r = ps->readdir(k->d, &e)) > 0) {
 		int sl = push(src_buf, (const char *)e.name), dl;
 		if (sl < 0) {
 			err = fail_at(src_buf, sl);
@@ -653,20 +684,28 @@ static int copy_tree(struct fm_progress *pr) {
 		if (err)
 			break;
 	}
-	ps->closedir(d);
+	depth--;
+	ps->closedir(k->d);
 	if (!err && r < 0)
 		err = fail_at(src_buf, (int)r);
-	if (err)
-		return err;
-	if (!merged) { // (a drawer merged into keeps its own bits)
-		err = pd->set_prot(dst_buf, ~0UL, se.prot, ~se.prot);
+	if (!err && !k->merged) { // (a drawer merged into keeps its own bits)
+		err = pd->set_prot(dst_buf, ~0UL, k->prot, ~k->prot);
 		if (err)
-			return fail_at(dst_buf, err);
-		keep_date(pd, &se);
+			fail_at(dst_buf, err);
+		se.year = k->year;
+		se.month = k->month;
+		se.day = k->day;
+		se.hour = k->hour;
+		se.minute = k->minute;
+		se.second = k->second;
+		if (!err)
+			keep_date(pd, &se);
 	}
-	if (pr)
+	if (!err && pr)
 		pr->items_done++;
-	return 0;
+out:
+	fm_mem_free(k, sizeof(*k));
+	return err;
 }
 
 int fm_op_copy(const char *src, const char *dst, struct fm_progress *pr) {
@@ -682,6 +721,7 @@ int fm_op_copy(const char *src, const char *dst, struct fm_progress *pr) {
 		return fail_at(dst, FM_ERR_NOTSUP);
 	if (pr && !pr->op)
 		pr->op = "Copy";
+	depth = 0;
 	return copy_tree(pr);
 }
 
@@ -789,19 +829,17 @@ int fm_op_delete(const char *path, int force, struct fm_progress *pr) {
 
 static struct {
 	struct fm_file *d;
-	const struct fm_provider_ops *p;
 	UWORD len; // length of tally_path for this level
-} tally_st[FM_TALLY_DEPTH];
+} tally_st[FM_MAX_DEPTH + 1];
 static int tally_depth;
+static const struct fm_provider_ops *tally_p; // (archives are not entered)
 static char tally_path[FM_MAX_PATH];
 
 static int tally_push(void) {
-	const struct fm_provider_ops *p = prov(tally_path);
-	struct fm_file *d = p ? p->opendir(tally_path) : 0;
+	struct fm_file *d = tally_p->opendir(tally_path);
 	if (!d)
-		return p ? p->error() : FM_ERR_NOTSUP;
+		return tally_p->error();
 	tally_st[tally_depth].d = d;
-	tally_st[tally_depth].p = p;
 	tally_st[tally_depth].len = (UWORD)strlen(tally_path);
 	tally_depth++;
 	return 0;
@@ -811,7 +849,8 @@ int fm_tally_begin(const char *path) {
 	tally_depth = 0;
 	if (set_path(tally_path, path))
 		return FM_ERR_LONG;
-	return tally_push();
+	tally_p = prov(tally_path);
+	return tally_p ? tally_push() : FM_ERR_NOTSUP;
 }
 
 int fm_tally_step(struct fm_tally *t) {
@@ -820,11 +859,11 @@ int fm_tally_step(struct fm_tally *t) {
 
 	for (n = 0; n < 4 && tally_depth > 0; n++) {
 		int top = tally_depth - 1;
-		LONG r = tally_st[top].p->readdir(tally_st[top].d, &e);
+		LONG r = tally_p->readdir(tally_st[top].d, &e);
 		if (r <= 0) { // this drawer is done (or unreadable from here)
 			if (r < 0)
 				t->partial = 1;
-			tally_st[top].p->closedir(tally_st[top].d);
+			tally_p->closedir(tally_st[top].d);
 			tally_depth--;
 			if (tally_depth > 0)
 				tally_path[tally_st[tally_depth - 1].len] = 0;
@@ -837,7 +876,9 @@ int fm_tally_step(struct fm_tally *t) {
 			continue;
 		}
 		t->dirs++;
-		if (tally_depth >= FM_TALLY_DEPTH
+		if (tally_depth >= FM_MAX_DEPTH)
+			t->deep = 1;
+		if (tally_depth > FM_MAX_DEPTH
 		    || fm_path_join(tally_path, tally_path, (const char *)e.name)) {
 			t->partial = 1;
 			continue;
@@ -853,7 +894,7 @@ int fm_tally_step(struct fm_tally *t) {
 void fm_tally_end(void) {
 	while (tally_depth > 0) {
 		tally_depth--;
-		tally_st[tally_depth].p->closedir(tally_st[tally_depth].d);
+		tally_p->closedir(tally_st[tally_depth].d);
 	}
 }
 
@@ -908,12 +949,16 @@ static int test_file(const struct fm_entry *e, struct fm_progress *pr) {
 static int test_tree(struct fm_progress *pr) {
 	const struct fm_provider_ops *p = prov(src_buf);
 	static struct fm_entry e; // (as in copy_tree)
-	struct fm_file *d = p->opendir(src_buf);
+	struct fm_file *d;
 	int err = 0;
 	LONG r;
 
+	if (depth > FM_MAX_DEPTH) // (the archive itself is none)
+		return fail_at(src_buf, FM_ERR_DEEP);
+	d = p->opendir(src_buf);
 	if (!d)
 		return fail_at(src_buf, p->error());
+	depth++;
 	while ((r = p->readdir(d, &e)) > 0) {
 		int sl = push(src_buf, (const char *)e.name);
 		if (sl < 0) {
@@ -925,6 +970,7 @@ static int test_tree(struct fm_progress *pr) {
 		if (err)
 			break;
 	}
+	depth--;
 	p->closedir(d);
 	if (!err && r < 0)
 		err = fail_at(src_buf, (int)r);
@@ -941,6 +987,7 @@ int fm_op_test(const char *path, ULONG *files, struct fm_progress *pr) {
 		return fail_at(path, FM_ERR_LONG);
 	if (!prov(src_buf))
 		return fail_at(path, FM_ERR_NOTSUP);
+	depth = 0;
 	err = test_tree(pr);
 	if (files)
 		*files = test_files;
@@ -973,6 +1020,9 @@ static int move_merge(struct fm_progress *pr) {
 	ULONG kept = 0, k;
 	int err = 0;
 
+	if (depth >= FM_MAX_DEPTH)
+		return fail_at(src_buf, FM_ERR_DEEP);
+	depth++;
 	for (;;) {
 		// An archive's listing stays what it was: once is enough.
 		int again = !d || !is_arc(ps);
@@ -981,17 +1031,21 @@ static int move_merge(struct fm_progress *pr) {
 		static struct fm_entry c, x; // (as in copy_tree)
 		LONG r;
 		int sl, dl;
-		if (!d)
-			return fail_at(src_buf, ps->error());
+		if (!d) {
+			err = fail_at(src_buf, ps->error());
+			break;
+		}
 		r = ps->readdir(d, &c);
 		for (k = 0; again && r > 0 && k < kept; k++)
 			r = ps->readdir(d, &c);
 		if (r <= 0 || !is_arc(ps))
 			ps->closedir(d);
-		if (r < 0)
-			return fail_at(src_buf, (int)r);
-		if (r == 0)
+		if (r <= 0) {
+			d = 0;
+			if (r)
+				err = fail_at(src_buf, (int)r);
 			break;
+		}
 		sl = push(src_buf, (const char *)c.name);
 		if (sl < 0) {
 			err = fail_at(src_buf, sl);
@@ -1012,8 +1066,9 @@ static int move_merge(struct fm_progress *pr) {
 			break;
 		err = 0;
 	}
+	depth--;
 	if (err) {
-		if (is_arc(ps))
+		if (d && is_arc(ps))
 			ps->closedir(d);
 		return err;
 	}
@@ -1028,7 +1083,7 @@ static int move_merge(struct fm_progress *pr) {
 // Move src_buf to dst_buf.
 static int move_tree(struct fm_progress *pr) {
 	const struct fm_provider_ops *ps = prov(src_buf), *pd = prov(dst_buf);
-	struct fm_entry se, de;
+	static struct fm_entry se, de; // (as in copy_tree)
 	int err;
 
 	err = ps->stat(src_buf, &se);
@@ -1139,6 +1194,7 @@ int fm_op_move(const char *src, const char *dst, struct fm_progress *pr) {
 		return fail_at(dst, FM_ERR_NOTSUP); // a drawer into itself
 	if (pr && !pr->op)
 		pr->op = "Move";
+	depth = 0;
 	if ((is_arc(prov(src_buf)) || is_arc(prov(dst_buf)))
 	    && !fm_op_same_archive(src_buf, dst_buf))
 		return move_by_copy(pr);

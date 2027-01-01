@@ -48,7 +48,7 @@ t ARC:big.zip/one
 k ret
 i 600
 k A-v
-w 60
+w 250
 s
 k r
 i 900

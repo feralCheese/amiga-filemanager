@@ -28,6 +28,7 @@
 #include "fm_crc.h"
 #include "fm_sys.h"
 #include "fm_arc.h"
+#include "fm_src.h"
 #include "fm_lz5.h"
 #include "fm_lh1.h"
 #include "fm_lh2.h"
@@ -36,7 +37,6 @@
 
 #include <exec/types.h>
 
-#define LBUF 512  // read window per open archive handle (like fm_zip's ZBUF)
 #define LSEEN 64  // directory names remembered per listing (dedupe)
 #define HBUF 260  // a level 0/1 base header (at most 2 + 255 bytes)
 
@@ -57,29 +57,6 @@ enum {
 // Where the protection bits come from.
 enum { P_AMIGA, P_UNIX, P_DOS };
 
-// An open archive file in its own provider (usually AmigaDOS), shared by
-// every listing and entry of that archive: copying a tree out holds one
-// listing per level plus the entry being read, and each would otherwise
-// cost an AmigaDOS file handle (there are FM_ADOS_MAX_FILES).
-struct lfh {
-	const struct fm_provider_ops *u;
-	struct fm_file *f;
-	ULONG size;  // archive file size
-	ULONG fpos;  // position of the file
-	UWORD refs;
-	char arch[FM_MAX_PATH];
-};
-
-// Buffered, seekable reader over an archive file (fm_zip's zsrc, with the
-// file handle shared): a 512-byte window per listing / entry.
-struct lsrc {
-	struct lfh *h;
-	ULONG size;  // archive file size
-	ULONG base;  // buf holds bytes [base, base + len)
-	UWORD len;
-	UBYTE buf[LBUF];
-};
-
 // One header, decoded.
 struct lent {
 	char name[FM_MAX_PATH]; // full name in the archive ("a/b/c.txt")
@@ -97,17 +74,18 @@ struct lent {
 };
 
 struct ldir {
-	struct lsrc src;
+	struct fm_src src;
 	ULONG next;      // offset of the next header
 	UWORD plen;      // length of prefix
 	UWORD nseen;
 	UBYTE done;
-	char prefix[FM_MAX_PATH]; // directory inside the archive, "" or "a/b/"
-	ULONG seen[LSEEN];        // hashes of directory names already listed
+	UWORD bytes;     // of memory this takes
+	ULONG seen[LSEEN];  // hashes of directory names already listed
+	char prefix[2];     // directory inside the archive, "" or "a/b/"
 };
 
 struct lfile {
-	struct lsrc src;
+	struct fm_src src;
 	ULONG pos;   // next packed byte in the archive file
 	ULONG left;  // packed bytes not yet read
 	ULONG out;   // bytes delivered so far
@@ -118,16 +96,13 @@ struct lfile {
 	UBYTE kind;
 };
 
-#define LFH_MAX 3 // archives open at once (e.g. one listed, one copied from)
-
-static struct lfh lfhs[LFH_MAX];
-// Listings and entries take their memory while they are open: 1K and 0.5K
-// each (change changing-archives).
-static UBYTE ndirs, nfiles;
-static struct lsrc stat_src; // stat() scans with its own window
-static struct lsrc osrc;     // the archive being changed, as it was ...
-static struct lsrc wsrc;     // ... and the file being written, read back
-static struct lfh wfh;       // through the write handle
+// Listings and entries take their memory while they are open (change
+// changing-archives).
+static UBYTE nfiles;
+static struct fm_src stat_src; // stat() scans with its own window
+static struct fm_src osrc;     // the archive being changed, as it was ...
+static struct fm_src wsrc;     // ... and the file being written, read back
+static struct fm_src_file wfh;       // through the write handle
 static struct lent ltmp;     // scratch entry (stack is small)
 static UBYTE hbuf[HBUF];     // header scratch
 static char lnote[FM_MAX_COMMENT]; // comment of the header last read
@@ -197,143 +172,10 @@ static int split(const char *path, char *arch, const char **rel) {
 #define name_hash fm_arc_hash
 #define rel_len fm_arc_len
 #define ws fm_arc
-
-// ---- archive reader -----------------------------------------------------------
-
-static int src_open(struct lsrc *s, const char *arch) {
-	struct fm_entry e;
-	struct lfh *h = 0;
-	int i, r;
-
-	s->h = 0;
-	s->base = 0;
-	s->len = 0;
-	for (i = 0; i < LFH_MAX; i++)
-		if (lfhs[i].refs && same_ci(lfhs[i].arch, arch)) {
-			h = &lfhs[i];
-			h->refs++;
-			s->h = h;
-			s->size = h->size;
-			return 0;
-		}
-	for (i = 0; i < LFH_MAX; i++)
-		if (!lfhs[i].refs) {
-			h = &lfhs[i];
-			break;
-		}
-	if (!h)
-		return FM_ERR_NOMEM;
-	h->u = fm_provider_for_path(arch);
-	if (!h->u || h->u == &fm_lha_ops || !h->u->seek)
-		return FM_ERR_NOTSUP; // archives inside archives: not supported
-	r = h->u->stat(arch, &e);
-	if (r)
-		return r;
-	if (e.is_dir)
-		return FM_ERR_NOTSUP;
-	h->f = h->u->open(arch, FM_OPEN_READ);
-	if (!h->f)
-		return h->u->error ? h->u->error() : FM_ERR_IO;
-	memcpy(h->arch, arch, FM_MAX_PATH);
-	h->size = s->size = e.size;
-	h->fpos = 0;
-	h->refs = 1;
-	s->h = h;
-	return 0;
-}
-
-static void src_close(struct lsrc *s) {
-	struct lfh *h = s->h;
-	if (h && h->refs && !--h->refs)
-		h->u->close(h->f);
-	s->h = 0;
-}
-
-static int src_at(struct lsrc *s, ULONG off) {
-	struct lfh *h = s->h;
-	if (off != h->fpos) {
-		int r = h->u->seek(h->f, off);
-		if (r)
-			return r;
-		h->fpos = off;
-	}
-	return 0;
-}
-
-// Load the window with the bytes from off on.
-static int src_fill(struct lsrc *s, ULONG off) {
-	ULONG want;
-	LONG n;
-	int r;
-
-	if (off >= s->size)
-		return FM_ERR_BADARCHIVE;
-	want = s->size - off;
-	if (want > LBUF)
-		want = LBUF;
-	r = src_at(s, off);
-	if (r)
-		return r;
-	n = s->h->u->read(s->h->f, s->buf, want);
-	if (n <= 0)
-		return n < 0 ? (int)n : FM_ERR_BADARCHIVE;
-	s->h->fpos += (ULONG)n;
-	if (s->h == &wfh && ws.hold_at != FM_ARC_NONE
-	    && ws.hold_at - off < (ULONG)n)
-		s->buf[ws.hold_at - off] = ws.hold; // (0 in the file so far)
-	s->base = off;
-	s->len = (UWORD)n;
-	return 0;
-}
-
-// Copy n bytes at off into dst (headers and names).
-static int src_get(struct lsrc *s, ULONG off, UBYTE *dst, ULONG n) {
-	if (off > s->size || n > s->size - off)
-		return FM_ERR_BADARCHIVE;
-	while (n) {
-		ULONG k;
-		if (off < s->base || off >= s->base + s->len) {
-			int r = src_fill(s, off);
-			if (r)
-				return r;
-		}
-		k = s->base + s->len - off;
-		if (k > n)
-			k = n;
-		memcpy(dst, s->buf + (off - s->base), k);
-		dst += k;
-		off += k;
-		n -= k;
-	}
-	return 0;
-}
-
-// Read up to n data bytes at off; big reads bypass the window.
-static LONG src_read(struct lsrc *s, ULONG off, UBYTE *dst, ULONG n) {
-	ULONG k;
-	LONG got;
-	int r;
-
-	if (n >= LBUF && !(off >= s->base && off < s->base + s->len)) {
-		r = src_at(s, off);
-		if (r)
-			return r;
-		got = s->h->u->read(s->h->f, dst, n);
-		if (got > 0)
-			s->h->fpos += (ULONG)got;
-		return got;
-	}
-	if (off < s->base || off >= s->base + s->len) {
-		r = src_fill(s, off);
-		if (r)
-			return r;
-	}
-	k = s->base + s->len - off;
-	if (k > n)
-		k = n;
-	memcpy(dst, s->buf + (off - s->base), k);
-	return (LONG)k;
-}
+#define src_open(s, arch) fm_src_open(s, arch, &fm_lha_ops)
+#define src_close fm_src_close
+#define src_get fm_src_get
+#define src_read fm_src_read
 
 // ---- header parsing ------------------------------------------------------------
 
@@ -476,7 +318,7 @@ static void build_name(struct lent *z) {
 // Walk an extended header chain from the size field at q. limit = end of
 // the header (level 2/3) or 0 (level 1: the chain runs into the file).
 // *endq = position of the terminating zero size; *total = sum of sizes.
-static int walk_ext(struct lsrc *s, ULONG q, ULONG limit, int fsz,
+static int walk_ext(struct fm_src *s, ULONG q, ULONG limit, int fsz,
 		    struct lent *z, int amiga, ULONG *endq, ULONG *total,
 		    ULONG *crcpos, UWORD *unix_mode, UBYTE *dosattr,
 		    UBYTE *have) {
@@ -571,7 +413,7 @@ static int walk_ext(struct lsrc *s, ULONG q, ULONG limit, int fsz,
 }
 
 // CRC-16 of [from, to) with the two bytes at crcpos counted as zero.
-static int header_crc(struct lsrc *s, ULONG from, ULONG to, ULONG crcpos,
+static int header_crc(struct fm_src *s, ULONG from, ULONG to, ULONG crcpos,
 		      UWORD *crc) {
 	UWORD c = 0;
 
@@ -619,7 +461,7 @@ static ULONG prot_of(int kind, UBYTE attr, UWORD mode) {
 
 // Decode the header at off. 1 = entry in *z, 2 = an entry to skip (a
 // symbolic link, or a name that cleans away), 0 = end of archive, <0 error.
-static int read_header(struct lsrc *s, ULONG off, struct lent *z) {
+static int read_header(struct fm_src *s, ULONG off, struct lent *z) {
 	ULONG hs, endq = 0, total = 0, crcpos = 0, hend;
 	UWORD mode = 0, crc;
 	UBYTE level, os = 0, attr, dosattr = 0, have = 0, unix_area = 0;
@@ -813,7 +655,7 @@ static void fill(struct fm_entry *e, const struct lent *z, const char *nm,
 // Scan the archive for rel ("a/b" or "a/b/"). 1 = file (z filled),
 // 2 = directory (z filled if it has its own entry), 0 = not there, <0 error.
 // Of names that differ only in case, the one spelled like rel is taken.
-static int find_entry(struct lsrc *s, const char *rel, struct lent *z) {
+static int find_entry(struct fm_src *s, const char *rel, struct lent *z) {
 	ULONG off = 0, other = FM_ARC_NONE;
 	int rlen = rel_len(rel), r, i, implied = 0;
 
@@ -887,7 +729,7 @@ static int ws_entry(ULONG off, struct lent *z) {
 	wfh.fpos = ws.fpos;
 	wsrc.h = &wfh;
 	wsrc.size = ws.high;
-	wsrc.len = 0;
+	fm_src_forget(&wsrc);
 	r = read_header(&wsrc, off, z);
 	ws.fpos = wfh.fpos;
 	return r == 1 ? 0 : r < 0 ? r : FM_ERR_BADARCHIVE;
@@ -1304,11 +1146,13 @@ static struct fm_file *lha_opendir(const char *path) {
 		fail(FM_ERR_INUSE); // listable after flush()
 		return 0;
 	}
-	d = ndirs < FM_LHA_MAX_DIRS ? fm_mem_alloc(sizeof(*d)) : 0;
+	n = (int)(sizeof(*d) + strlen(rel));
+	d = fm_mem_alloc((ULONG)n);
 	if (!d) {
 		fail(FM_ERR_NOMEM);
 		return 0;
 	}
+	d->bytes = (UWORD)n;
 	r = src_open(&d->src, arch);
 	if (!r && d->src.size == 0)
 		r = FM_ERR_BADARCHIVE; // an empty file is no archive
@@ -1321,11 +1165,11 @@ static struct fm_file *lha_opendir(const char *path) {
 	}
 	if (r) {
 		src_close(&d->src);
-		fm_mem_free(d, sizeof(*d));
+		fm_mem_free(d, d->bytes);
 		fail(r);
 		return 0;
 	}
-	for (n = 0; rel[n] && n < FM_MAX_PATH - 2; n++)
+	for (n = 0; rel[n]; n++)
 		d->prefix[n] = rel[n];
 	if (n > 0 && d->prefix[n - 1] != '/')
 		d->prefix[n++] = '/';
@@ -1334,7 +1178,6 @@ static struct fm_file *lha_opendir(const char *path) {
 	d->nseen = 0;
 	d->next = 0;
 	d->done = 0;
-	ndirs++;
 	return (struct fm_file *)d;
 }
 
@@ -1386,8 +1229,7 @@ static LONG lha_readdir(struct fm_file *f, struct fm_entry *e) {
 static int lha_closedir(struct fm_file *f) {
 	struct ldir *d = (struct ldir *)f;
 	src_close(&d->src);
-	fm_mem_free(d, sizeof(*d));
-	ndirs--;
+	fm_mem_free(d, d->bytes);
 	return 0;
 }
 

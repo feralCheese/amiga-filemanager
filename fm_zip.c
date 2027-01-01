@@ -17,10 +17,10 @@
 #include "fm_deflate.h"
 #include "fm_sys.h"
 #include "fm_arc.h"
+#include "fm_src.h"
 
 #include <exec/types.h>
 
-#define ZBUF 512   // read window per open archive handle
 #define ZSEEN 64   // directory names remembered per listing (dedupe)
 
 #define SIG_EOCD    0x06054b50UL
@@ -28,18 +28,6 @@
 #define SIG_LOCAL   0x04034b50UL
 
 #define RWED (FM_PROT_READ | FM_PROT_WRITE | FM_PROT_EXECUTE | FM_PROT_DELETE)
-
-// Buffered, seekable reader over the archive file, which lives in another
-// provider (usually AmigaDOS).
-struct zsrc {
-	const struct fm_provider_ops *u;
-	struct fm_file *f;
-	ULONG size;  // archive file size
-	ULONG base;  // buf holds bytes [base, base + len)
-	ULONG fpos;  // position of the underlying file
-	UWORD len;
-	UBYTE buf[ZBUF];
-};
 
 // One central directory record, decoded.
 struct zent {
@@ -50,17 +38,18 @@ struct zent {
 };
 
 struct zdir {
-	struct zsrc src;
+	struct fm_src src;
 	ULONG next;      // offset of the next central record
 	UWORD left;      // central records not yet read
 	UWORD plen;      // length of prefix
 	UWORD nseen;
-	char  prefix[FM_MAX_PATH]; // directory inside the archive, "" or "a/b/"
-	ULONG seen[ZSEEN];         // hashes of directory names already listed
+	UWORD bytes;     // of memory this takes
+	ULONG seen[ZSEEN];  // hashes of directory names already listed
+	char  prefix[2];    // directory inside the archive, "" or "a/b/"
 };
 
 struct zfile {
-	struct zsrc src;
+	struct fm_src src;
 	ULONG pos;   // next compressed byte in the archive file
 	ULONG left;  // compressed bytes not yet read
 	ULONG out;   // bytes delivered so far
@@ -69,11 +58,11 @@ struct zfile {
 	UBYTE inflating;
 };
 
-// Listings and entries take their memory while they are open: 1K and 0.5K
-// each (change changing-archives).
-static UBYTE ndirs, nfiles;
-static struct zsrc stat_src;  // stat() scans with its own window
-static struct zsrc osrc;      // the archive being changed, as it was
+// Listings and entries take their memory while they are open (change
+// changing-archives).
+static UBYTE nfiles;
+static struct fm_src stat_src;  // stat() scans with its own window
+static struct fm_src osrc;      // the archive being changed, as it was
 static struct zent ztmp;      // scratch record (stack is only ~4K)
 static int last_err;
 
@@ -133,116 +122,13 @@ static int split(const char *path, char *arch, const char **rel) {
 #define name_hash fm_arc_hash
 #define rel_len fm_arc_len
 #define ws fm_arc
+#define src_open(s, arch) fm_src_open(s, arch, &fm_zip_ops)
+#define src_close fm_src_close
+#define src_fill fm_src_fill
+#define src_get fm_src_get
+#define src_read fm_src_read
 
 // ---- archive reader -------------------------------------------------------------
-
-static int src_open(struct zsrc *s, const char *arch) {
-	struct fm_entry e;
-	int r;
-
-	s->f = 0;
-	s->u = fm_provider_for_path(arch);
-	if (!s->u || s->u == &fm_zip_ops || !s->u->seek)
-		return FM_ERR_NOTSUP; // archives inside archives: not supported
-	r = s->u->stat(arch, &e);
-	if (r)
-		return r;
-	if (e.is_dir)
-		return FM_ERR_NOTSUP;
-	s->f = s->u->open(arch, FM_OPEN_READ);
-	if (!s->f)
-		return s->u->error ? s->u->error() : FM_ERR_IO;
-	s->size = e.size;
-	s->base = s->fpos = 0;
-	s->len = 0;
-	return 0;
-}
-
-static void src_close(struct zsrc *s) {
-	if (s->f)
-		s->u->close(s->f);
-	s->f = 0;
-}
-
-static int src_at(struct zsrc *s, ULONG off) {
-	if (off != s->fpos) {
-		int r = s->u->seek(s->f, off);
-		if (r)
-			return r;
-		s->fpos = off;
-	}
-	return 0;
-}
-
-// Load the window with the bytes from off on.
-static int src_fill(struct zsrc *s, ULONG off) {
-	ULONG want;
-	LONG n;
-	int r;
-
-	if (off >= s->size)
-		return FM_ERR_BADARCHIVE;
-	want = s->size - off;
-	if (want > ZBUF)
-		want = ZBUF;
-	r = src_at(s, off);
-	if (r)
-		return r;
-	n = s->u->read(s->f, s->buf, want);
-	if (n <= 0)
-		return n < 0 ? (int)n : FM_ERR_BADARCHIVE;
-	s->fpos += (ULONG)n;
-	s->base = off;
-	s->len = (UWORD)n;
-	return 0;
-}
-
-// Copy n bytes at off into dst (n small: headers and names).
-static int src_get(struct zsrc *s, ULONG off, UBYTE *dst, ULONG n) {
-	while (n) {
-		ULONG k;
-		if (off < s->base || off >= s->base + s->len) {
-			int r = src_fill(s, off);
-			if (r)
-				return r;
-		}
-		k = s->base + s->len - off;
-		if (k > n)
-			k = n;
-		memcpy(dst, s->buf + (off - s->base), k);
-		dst += k;
-		off += k;
-		n -= k;
-	}
-	return 0;
-}
-
-// Read up to n data bytes at off; big reads bypass the window.
-static LONG src_read(struct zsrc *s, ULONG off, UBYTE *dst, ULONG n) {
-	ULONG k;
-	LONG got;
-	int r;
-
-	if (n >= ZBUF && !(off >= s->base && off < s->base + s->len)) {
-		r = src_at(s, off);
-		if (r)
-			return r;
-		got = s->u->read(s->f, dst, n);
-		if (got > 0)
-			s->fpos += (ULONG)got;
-		return got;
-	}
-	if (off < s->base || off >= s->base + s->len) {
-		r = src_fill(s, off);
-		if (r)
-			return r;
-	}
-	k = s->base + s->len - off;
-	if (k > n)
-		k = n;
-	memcpy(dst, s->buf + (off - s->base), k);
-	return (LONG)k;
-}
 
 // The end of an archive, as find_eocd() found it last.
 static struct {
@@ -253,7 +139,7 @@ static struct {
 // Find the EOCD record, scanning back from the end (the comment after it
 // may be up to 65535 bytes), and fill zend. If there is none, the machine may
 // have stopped while entries were added: the old one is further back then.
-static int find_eocd(struct zsrc *s) {
+static int find_eocd(struct fm_src *s) {
 	ULONG lowest, start, end = s->size;
 	UBYTE h[22];
 	int r, i;
@@ -262,12 +148,12 @@ static int find_eocd(struct zsrc *s) {
 		return FM_ERR_BADARCHIVE;
 	lowest = s->size > 65535UL + 22 ? s->size - (65535UL + 22) : 0;
 	for (;;) {
-		start = end - lowest > ZBUF ? end - ZBUF : lowest;
+		start = end - lowest > FM_SRC_BUF ? end - FM_SRC_BUF : lowest;
 		r = src_fill(s, start);
 		if (r)
 			return r;
 		for (i = (int)(end - start) - 4; i >= 0; i--) {
-			const UBYTE *p = s->buf + i;
+			const UBYTE *p = s->w->buf + i;
 			ULONG pos = start + (ULONG)i, cd, cdsize, n;
 			if (p[0] != 'P' || p[1] != 'K' || p[2] != 5 || p[3] != 6
 			    || pos + 22 > s->size)
@@ -316,7 +202,7 @@ static int find_eocd(struct zsrc *s) {
 static char znote[FM_MAX_COMMENT]; // comment of the entry last read
 
 // Decode the central record at *off and advance *off past it.
-static int read_central(struct zsrc *s, ULONG *off, struct zent *z) {
+static int read_central(struct fm_src *s, ULONG *off, struct zent *z) {
 	UBYTE h[46];
 	ULONG nl, xl, cl, n, i, skip = 0;
 	int r = src_get(s, *off, h, 46);
@@ -431,7 +317,7 @@ static void fill(struct fm_entry *e, const struct zent *z, const char *nm,
 // Scan the whole central directory of s for rel ("a/b" or "a/b/").
 // Returns 1 = file (z filled), 2 = directory, 0 = not there, <0 = error.
 // Of names that differ only in case, the one spelled like rel is taken.
-static int find_entry(struct zsrc *s, const char *rel, struct zent *z) {
+static int find_entry(struct fm_src *s, const char *rel, struct zent *z) {
 	ULONG off, here, other = FM_ARC_NONE;
 	UWORD left;
 	int rlen = rel_len(rel), r, i;
@@ -1194,11 +1080,13 @@ static struct fm_file *zip_opendir(const char *path) {
 		fail(FM_ERR_INUSE); // listable after flush()
 		return 0;
 	}
-	d = ndirs < FM_ZIP_MAX_DIRS ? fm_mem_alloc(sizeof(*d)) : 0;
+	n = (int)(sizeof(*d) + strlen(rel));
+	d = fm_mem_alloc((ULONG)n);
 	if (!d) {
 		fail(FM_ERR_NOMEM);
 		return 0;
 	}
+	d->bytes = (UWORD)n;
 	r = src_open(&d->src, arch);
 	if (!r)
 		r = find_eocd(&d->src);
@@ -1206,18 +1094,17 @@ static struct fm_file *zip_opendir(const char *path) {
 	d->left = zend.count;
 	if (r) {
 		src_close(&d->src);
-		fm_mem_free(d, sizeof(*d));
+		fm_mem_free(d, d->bytes);
 		fail(r);
 		return 0;
 	}
-	for (n = 0; rel[n] && n < FM_MAX_PATH - 2; n++)
+	for (n = 0; rel[n]; n++)
 		d->prefix[n] = rel[n];
 	if (n > 0 && d->prefix[n - 1] != '/')
 		d->prefix[n++] = '/';
 	d->prefix[n] = 0;
 	d->plen = (UWORD)n;
 	d->nseen = 0;
-	ndirs++;
 	return (struct fm_file *)d;
 }
 
@@ -1265,8 +1152,7 @@ static LONG zip_readdir(struct fm_file *f, struct fm_entry *e) {
 static int zip_closedir(struct fm_file *f) {
 	struct zdir *d = (struct zdir *)f;
 	src_close(&d->src);
-	fm_mem_free(d, sizeof(*d));
-	ndirs--;
+	fm_mem_free(d, d->bytes);
 	return 0;
 }
 

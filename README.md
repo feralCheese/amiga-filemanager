@@ -88,6 +88,10 @@ emulator.
   - Comments and protection bits in archives cannot be changed yet, nor can
     encrypted, multi-disk and ZIP64 archives.
 
+  Drawers can be nested up to 32 deep, in archives and on disks. A drawer with
+  more is refused before anything of it is copied; deleting it works, and so
+  does moving it within a disk.
+
   Unpacking a ZIP needs 33K of free memory in one piece, and adding to one
   16K. An LHA archive needs up to 42K. All of it only while the command runs.
 - **Long names:** names of up to 106 characters work in full, on disks that
@@ -113,7 +117,8 @@ emulator.
   changes it. It never puts up an "insert volume" requester for a disk that
   has gone.
 - **Search:** finds files in a drawer and, optionally, its subdrawers, with
-  results shown as they are found.
+  results shown as they are found. If some drawers could not be searched, the
+  status bar says so.
 - **Properties:** cards for the computer (chipset, Kickstart, CPU, memory),
   drives (capacity, used and free space), drawers and files. The AmigaDOS
   comment of a file or drawer is shown there and can be edited.
@@ -180,6 +185,7 @@ The Python checks compare what the Amiga extracted or created with host
 tools:
 
 - `check-lha-host.py` tests the LHA code on the PC.
+- `check-deep.py` copies, moves and searches deeply nested drawers there.
 - `check-lha-adf.py` and `check-extract.py` read the results back out of the
   floppy images.
 

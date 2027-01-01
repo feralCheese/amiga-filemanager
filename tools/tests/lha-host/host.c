@@ -14,6 +14,12 @@
 //        add:FILE=REL  replace:FILE=REL  cut:FILE=REL (written, taken back)
 //        mkdir:REL  del:REL  rm:REL (tree)  force:REL  mv:REL=REL  stat:REL
 //        cancel (at the end: drop it)  other: (another program changes ARCH)
+//   lhahost op OP...                  fm_ops and fm_find on any paths, each a
+//        command of its own (change deep-drawers):
+//        copy:SRC=DST  move:SRC=DST  del:PATH  test:ARCH/
+//        count:PATH (as Properties)  find:PATH=PATTERN
+//        NODIR=text: a drawer with that in its path cannot be read
+//        NOMEM=n: the n-th request for memory fails
 //
 // ARCH may be a .lha or a .zip. For "change", these make the disk fail:
 //   FAIL=n:error   the n-th change of the disk fails, later ones work
@@ -38,11 +44,42 @@
 #include "fm_lha.h"
 #include "fm_zip.h"
 #include "fm_sys.h"
+#include "fm_str.h"
+#include "fm_ops.h"
+#include "fm_find.h"
 
 // ---- stubs for the Amiga side -------------------------------------------------
 
 int fm_lower(int c) {
 	return tolower(c);
+}
+
+int fm_name_cmp(const char *a, const char *b) {
+	return _stricmp(a, b);
+}
+
+int fm_append(char *b, int n, int max, const char *s) {
+	while (*s && n < max - 1)
+		b[n++] = *s++;
+	b[n] = 0;
+	return n;
+}
+
+int fm_append_num(char *b, int n, int max, LONG v) {
+	char t[16];
+	snprintf(t, sizeof(t), "%ld", (long)v);
+	return fm_append(b, n, max, t);
+}
+
+void *fm_pool_alloc(int id, ULONG size) {
+	(void)id;
+	return malloc(size);
+}
+
+void fm_pane_results_add(const char *rel, const struct fm_entry *e) {
+	(void)e;
+	if (getenv("SHOW"))
+		printf("found %s\n", rel);
 }
 
 void fm_sys_now(struct fm_entry *e) {
@@ -53,10 +90,16 @@ void fm_sys_now(struct fm_entry *e) {
 	e->minute = 34;
 }
 
-static long mem_live;
+static long mem_live, mem_calls;
 
 void *fm_mem_alloc(ULONG size) {
-	void *p = malloc(size);
+	static long fails = -1;
+	void *p;
+	if (fails < 0)
+		fails = getenv("NOMEM") ? atol(getenv("NOMEM")) : 0;
+	if (++mem_calls == fails)
+		return 0;
+	p = malloc(size);
 	if (p)
 		mem_live += (long)size;
 	return p;
@@ -222,6 +265,10 @@ static struct fm_file *host_opendir(const char *path) {
 	struct hfile *h;
 	DIR *d;
 
+	if (getenv("NODIR") && strstr(path, getenv("NODIR"))) {
+		herr = FM_ERR_IO;
+		return 0;
+	}
 	if (!host_path(path, p) || !(d = opendir(p))) {
 		herr = FM_ERR_NOTFOUND;
 		return 0;
@@ -266,7 +313,7 @@ static int host_unlink(const char *path, int force) {
 			machine_stops();
 		return FM_ERR_INUSE;
 	}
-	return remove(p) ? FM_ERR_INUSE : 0;
+	return remove(p) && _rmdir(p) ? FM_ERR_INUSE : 0;
 }
 
 static int host_rename(const char *a, const char *b) {
@@ -348,6 +395,7 @@ static const char *errname(int e) {
 	case FM_ERR_CANCEL: return "CANCEL";
 	case FM_ERR_NOTEMPTY: return "NOTEMPTY";
 	case FM_ERR_XDEV: return "XDEV";
+	case FM_ERR_DEEP: return "DEEP";
 	}
 	return "?";
 }
@@ -712,6 +760,74 @@ static int change(const char *arch, char *op) {
 	return FM_ERR_NOTSUP;
 }
 
+// ---- fm_ops --------------------------------------------------------------------
+
+static int ask(struct fm_progress *p, const char *dst, const struct fm_entry *a,
+	       const struct fm_entry *b) {
+	(void)p;
+	(void)dst;
+	(void)a;
+	(void)b;
+	return FM_CLASH_REPLACE;
+}
+
+static int op(char *o) {
+	struct fm_progress pr;
+	char p[FM_MAX_PATH * 2], q[FM_MAX_PATH * 2];
+	char *a = strchr(o, ':'), *b;
+	int r;
+
+	if (!a)
+		return 2;
+	*a++ = 0;
+	b = strchr(a, '=');
+	if (b)
+		*b++ = 0;
+	snprintf(p, sizeof(p), "W:%s", a);
+	snprintf(q, sizeof(q), "W:%s", b ? b : "");
+	memset(&pr, 0, sizeof(pr));
+	pr.clash = ask;
+	printf("%s %s: ", o, a);
+	if (!strcmp(o, "count")) {
+		struct fm_tally t;
+		memset(&t, 0, sizeof(t));
+		r = fm_tally_begin(p);
+		if (!r) {
+			while (fm_tally_step(&t))
+				;
+			fm_tally_end();
+			printf("%u files, %u drawers, %u bytes%s: ", t.files,
+			       t.dirs, t.bytes, t.partial ? " (some unread)" : "");
+			if (t.deep)
+				printf("too deep to copy: ");
+		}
+	} else if (!strcmp(o, "find")) {
+		r = fm_find_start(p, b, 1);
+		if (!r) {
+			while (fm_find_step())
+				;
+			printf("%u found%s: ", fm_find_found(),
+			       fm_find_skipped() ? " (some drawers not searched)" : "");
+		}
+	} else if (!strcmp(o, "test")) {
+		ULONG n = 0;
+		r = fm_op_flush(fm_op_test(p, &n, &pr), &pr);
+		printf("%u files: ", n);
+	} else {
+		fm_op_names_reset();
+		r = !strcmp(o, "copy") ? fm_op_copy(p, q, &pr)
+		    : !strcmp(o, "move") ? fm_op_move(p, q, &pr)
+		    : fm_op_delete(p, 0, &pr);
+		if (r > 0)
+			r = 0;
+		r = fm_op_flush(r, &pr);
+		printf("%u items: ", pr.items_done);
+	}
+	printf("%s\n", fm_err_text(r));
+	fm_provider_idle();
+	return r ? 1 : 0;
+}
+
 int main(int argc, char **argv) {
 	char loc[FM_MAX_PATH * 2];
 
@@ -721,6 +837,22 @@ int main(int argc, char **argv) {
 	if (argc < 3) {
 		fprintf(stderr, "usage: see host.c\n");
 		return 2;
+	}
+	if (!strcmp(argv[1], "op")) {
+		int i, bad = 0;
+		fm_ops_init();
+		for (i = 2; i < argc; i++) {
+			char o[2048];
+			snprintf(o, sizeof(o), "%s", argv[i]);
+			bad |= op(o);
+		}
+		if (getenv("NOMEM"))
+			printf("%ld requests\n", mem_calls);
+		if (mem_live) {
+			printf("LEAK: %ld bytes\n", mem_live);
+			bad = 1;
+		}
+		return bad;
 	}
 	snprintf(loc, sizeof(loc), "W:%s/", argv[2]);
 	arc_ops = fm_provider_for_path(loc);

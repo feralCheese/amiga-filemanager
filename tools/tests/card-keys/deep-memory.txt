@@ -1,0 +1,153 @@
+w 40
+i 300
+k A-l
+n 60 bs
+t DEEP:z13.zip
+k ret
+i 600
+k A-a
+w 5
+k A-l
+n 60 bs
+t DEEP:l33.lha
+k ret
+i 600
+k A-a
+w 5
+k A-l
+n 60 bs
+t DEEP:t13
+k ret
+i 600
+k A-a
+w 5
+k A-l
+n 60 bs
+t DEEP:one
+k ret
+i 600
+k A-l
+n 60 bs
+t DEEP:o4
+k ret
+i 600
+a start
+l 3
+k A-l
+n 60 bs
+t DEEP:z13.zip
+k ret
+i 600
+k A-a
+w 5
+k A-c
+i 100
+k A-l
+n 60 bs
+t DEEP:o1
+k ret
+i 600
+k A-v
+i 6000
+k A-a
+w 5
+k A-d
+q 100
+k L-v
+i 6000
+k A-l
+n 60 bs
+t DEEP:o4
+k ret
+i 600
+a unpacked
+k A-l
+n 60 bs
+t DEEP:l33.lha
+k ret
+i 600
+k A-a
+w 5
+k A-c
+i 100
+k A-l
+n 60 bs
+t DEEP:o1
+k ret
+i 600
+k A-v
+i 6000
+s
+k A-l
+n 60 bs
+t DEEP:o4
+k ret
+i 600
+a refused
+k A-l
+n 60 bs
+t DEEP:t13
+k ret
+i 600
+k A-a
+w 5
+k A-c
+i 100
+k A-l
+n 60 bs
+t DEEP:o1
+k ret
+i 600
+k A-v
+w 60
+k esc
+i 6000
+s
+k A-a
+w 5
+k A-d
+q 100
+k L-v
+i 6000
+k A-l
+n 60 bs
+t DEEP:o4
+k ret
+i 600
+a cancelled
+k A-l
+n 60 bs
+t DEEP:one
+k ret
+i 600
+k A-a
+w 5
+k A-y
+i 3000
+k A-l
+n 60 bs
+t DEEP:o4
+k ret
+i 600
+a tested
+k A-l
+n 60 bs
+t DEEP:t13
+k ret
+i 600
+k A-f
+q 100
+n 20 bs
+t f*
+k ret
+q 100
+k L-v
+i 1200
+k A-l
+n 60 bs
+t DEEP:o4
+k ret
+i 600
+a found
+z
+k A-q

@@ -1,0 +1,51 @@
+w 40
+i 300
+k A-l
+n 60 bs
+t DEEP:one
+k ret
+i 600
+k A-a
+w 5
+k A-y
+i 3000
+s
+k A-l
+n 60 bs
+t DEEP:z13.zip
+k ret
+i 600
+k A-a
+w 5
+k A-s
+w 400
+s
+k esc
+w 20
+k A-l
+n 60 bs
+t DEEP:t13
+k ret
+i 600
+k A-a
+w 5
+k A-s
+w 400
+s
+k esc
+w 20
+k A-l
+n 60 bs
+t DEEP:t13
+k ret
+i 600
+k A-f
+q 100
+n 20 bs
+t f*
+k ret
+q 100
+k L-v
+i 1200
+s
+k A-q

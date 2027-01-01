@@ -1,0 +1,12 @@
+w 40
+i 300
+k A-l
+n 60 bs
+t Other:
+k ret
+i 600
+o 400 200 DEEP:t33|d01
+w 30
+i 1500
+s
+k A-q
